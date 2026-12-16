@@ -123,6 +123,17 @@ title bar, or in the bottom bar in full screen).
 - **Display:** with more than one display on the Mac, pick the one to show.
 - **Mac resolution:** changes the resolution of the display being shown, as
   System Settings > Displays would. It lasts until you log out of the Mac.
+  The list only goes as high as the Mac's own screen allows.
+- **Match this window:** gives the Mac a virtual display exactly the size of
+  the viewer's picture and makes the Mac's own screen mirror it, so the whole
+  desktop takes that size (go full screen first to match your monitor). The
+  Mac's own screen shows the same picture, letterboxed. "Back to the Mac's own
+  screen" undoes it, and so does closing the viewer. Up to 3840 x 2160; sizes
+  up to 1920 x 1080 are drawn at Retina sharpness.
+- **Add a display this size:** the same virtual display, but as an extra
+  screen beside the Mac's own. Switch between them under Display.
+  Both of these use a part of macOS that Apple does not document, so a future
+  macOS update could stop them working; nothing else depends on them.
 - **Files:** drop files on the viewer window and they land in the Mac's
   Downloads folder. To bring files the other way, copy them in Finder
   (Cmd+C) and choose "Get the files copied on the Mac"; they are saved to the
@@ -299,6 +310,7 @@ do not trust, such as public Wi-Fi, stop it
 | The picture shows but clicks and keys do nothing | Accessibility is not switched on for Python on the Mac. Same fix. |
 | "That code was not accepted" | Run `./macbridge-service.command code` on the Mac and type the code it prints. |
 | The picture is soft or stutters | The network is the limit: prefer a cable or 5 GHz Wi-Fi, or lower the data rate with the agent's `--bitrate`. |
+| After an update the Mac asks again to allow "mbcapture", although it is already switched on | macOS ties the permission to the exact build of the capture helper, which was rebuilt. In Screen & System Audio Recording, select **mbcapture**, press **−**, reconnect, and allow it again. |
 | The window closes or will not open | Errors are kept in `%USERPROFILE%\.macbridge\viewer.log` and `launcher.log` on the PC, and `~/.macbridge/agent.log` on the Mac. |
 
 ## What is in this folder
@@ -306,7 +318,7 @@ do not trust, such as public Wi-Fi, stop it
 | File | What it is |
 | --- | --- |
 | `install-mac.command`, `install-windows.bat` | one-time setup for each side |
-| `agent.py`, `capture.swift` | the Mac agent and its screen-capture helper |
+| `agent.py`, `capture.swift`, `display.m` | the Mac agent and its screen-capture and virtual-display helpers |
 | `launcher.pyw`, `client.py` | the Windows launcher and viewer |
 | `protocol.py` | what the two sides say to each other |
 | `macbridge-service.command`, `start-agent.command` | run the agent in the background, or in a Terminal window |

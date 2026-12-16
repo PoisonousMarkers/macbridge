@@ -143,6 +143,31 @@ def check_permissions():
 
 
 HELPER_AUDIO = False  # the helper in use understands --audio
+DISPLAY_SRC = Path(__file__).resolve().with_name("display.m")
+DISPLAY_BIN = HELPER_BIN.with_name("mbdisplay")
+
+
+def display_helper():
+    """Path of the virtual-display helper, compiled on first use, or None."""
+    if sys.platform != "darwin" or not DISPLAY_SRC.exists():
+        return None
+    if DISPLAY_BIN.exists() and DISPLAY_BIN.stat().st_mtime >= DISPLAY_SRC.stat().st_mtime:
+        return DISPLAY_BIN
+    try:
+        DISPLAY_BIN.parent.mkdir(exist_ok=True)
+        built = subprocess.run(
+            ["xcrun", "clang", "-fobjc-arc", "-O2", "-framework", "Foundation",
+             "-framework", "CoreGraphics", str(DISPLAY_SRC), "-o", str(DISPLAY_BIN)],
+            capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  display helper not built ({e!r})")
+        return None
+    if built.returncode != 0:
+        lines = (built.stderr or built.stdout).strip().splitlines()
+        errors = [line for line in lines if "error" in line]
+        print(f"  display helper not built ({(errors or lines or ['clang failed'])[0]})")
+        return None
+    return DISPLAY_BIN
 
 
 def capture_helper():
@@ -828,6 +853,7 @@ class Session:
         self.can_audio = False     # viewer can play sound
         self.audio = False         # viewer wants sound now
         self.sounding = False      # the helper in use was started with sound
+        self.virtual = None        # (process, width, height, mirror) of the added display
         self.mic = None            # MicOut, made when the first microphone sound arrives
         self.inbox = FileInbox(Path.home() / "Downloads")
         self.outgoing = 0          # number of the last file transfer sent
@@ -918,7 +944,11 @@ class Session:
         out = {"t": "info", "display": self.mon_index, "displays": [], "modes": [], "mode": -1,
                "audio": bool(HELPER_AUDIO and getattr(self.args, "helper", None)
                              and getattr(self.args, "audio", True) and self.video),
-               "files": 1, "mic": 0, "mic_hint": ""}
+               "files": 1, "mic": 0, "mic_hint": "", "virtual": 0,
+               "can_virtual": int(sys.platform == "darwin" and DISPLAY_SRC.exists())}
+        if self.virtual:
+            out["virtual"] = {"w": self.virtual[1], "h": self.virtual[2],
+                              "mirror": int(self.virtual[3])}
         try:
             probe = MicOut()
             out["mic"], out["mic_hint"] = int(probe.device is not None), probe.hint()
@@ -977,9 +1007,69 @@ class Session:
             except OSError:
                 return
 
+    def virtual_off(self):
+        """Remove the added display; macOS puts the others back as they were."""
+        virtual, self.virtual = self.virtual, None
+        if not virtual:
+            return False
+        proc = virtual[0]
+        try:
+            proc.stdin.close()
+            proc.wait(3)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+        return True
+
+    def virtual_on(self, width, height, mirror):
+        """Give the Mac a display of this size. With mirror, its other displays
+        show the same picture, so the whole desktop takes the size."""
+        self.virtual_off()
+        helper = display_helper()
+        if not helper:
+            return "The Mac could not build its display helper"
+        width = min(max(int(width), 640), 3840) & ~1
+        height = min(max(int(height), 480), 2160) & ~1
+        sharp = width * 2 <= 3840 and height * 2 <= 2160  # room to draw at Retina sharpness
+        proc = subprocess.Popen(
+            [str(helper), "--width", str(width), "--height", str(height),
+             "--hidpi", str(int(sharp)), "--mirror", str(int(mirror))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        line = proc.stdout.readline()  # "id N", or nothing if it gave up
+        if not line.startswith(b"id "):
+            why = proc.stderr.read().decode("utf-8", "replace").strip() or "no reason given"
+            print(f"  virtual display not made: {why}")
+            proc.kill()
+            return f"The Mac would not add a display ({why})"
+        self.virtual = (proc, width, height, bool(mirror))
+        time.sleep(1.5)  # let macOS rearrange the desktop
+        self.mon_index = 1
+        try:
+            bounds = Quartz.CGDisplayBounds(int(line.split()[1]))
+            with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+                for number, mon in enumerate(sct.monitors[1:], 1):
+                    if (mon["left"], mon["top"]) == (int(bounds.origin.x), int(bounds.origin.y)):
+                        self.mon_index = number
+        except Exception as e:
+            print(f"  could not find the new display: {e!r}")
+        print(f"  virtual display {width}x{height}" + (" (mirrored)" if mirror else ""))
+        return ""
+
     def change(self, m):
         """Apply {"t": "set", ...} from the viewer's options menu."""
         try:
+            if "virtual" in m:
+                wanted = m["virtual"]
+                problem = ""
+                if wanted:
+                    problem = self.virtual_on(wanted.get("w", 1920), wanted.get("h", 1080),
+                                              wanted.get("mirror", 1))
+                elif self.virtual_off():
+                    time.sleep(1.5)
+                    self.mon_index = getattr(self.args, "monitor", 1)
+                if problem:
+                    self.tell({"t": "note", "text": problem})
+                self.force = True
+                self.epoch += 1
             if "audio" in m:
                 self.audio = bool(m["audio"])
                 if self.audio and not self.sounding:
@@ -1344,6 +1434,7 @@ class Session:
             self.stop()
             self.inj.release_all()
             self.inbox.close()
+            self.virtual_off()
             if self.mic is not None:
                 self.mic.close()
             self.done.set()

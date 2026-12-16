@@ -174,6 +174,8 @@ class Receiver(threading.Thread):
             note = ("sent" if m.get("ok") else "failed", str(m.get("name", "")))
         elif t == "file_none":
             note = ("none", "")
+        elif t == "note":
+            note = ("note", str(m.get("text", ""))[:200])
         if note:
             with self.lock:
                 self.notes.append(note)
@@ -611,6 +613,7 @@ class Chrome:
         self.sound = False    # the Mac's sound is playing here
         self.mic = False      # the PC's microphone is going to the Mac
         self.sound_ok = self.mic_ok = False  # this PC can play / record
+        self.view_size = (0, 0)  # the picture area, for "match this window"
         self.toast = None
         self.toast_until = 0.0
         self.help = False
@@ -971,14 +974,29 @@ class Chrome:
         if mic_hint:
             rows.append(("note", mic_hint, None, False, ""))
         displays = info.get("displays") or []
-        if len(displays) > 1:
+        virtual = info.get("virtual") or None
+        size = f"{self.view_size[0] & ~1} \u00d7 {self.view_size[1] & ~1}"
+        extra = bool(virtual) and not virtual.get("mirror")
+        if len(displays) > 1 or extra or (info.get("can_virtual") and not virtual):
             rows.append(("head", "Display", None, False, ""))
-            for d in displays:
+            for d in displays if len(displays) > 1 else []:
                 rows.append(("row", f"{d.get('name')}  {d.get('w')} \u00d7 {d.get('h')}",
                              f"menu:display:{d.get('i')}", d.get("i") == info.get("display"), ""))
+            if extra:
+                rows.append(("row", "Remove the added display", "menu:virtual_off", False, ""))
+            elif info.get("can_virtual") and not virtual:
+                rows.append(("row", f"Add a display this size ({size})", "menu:extend", False, ""))
         modes = info.get("modes") or []
-        if modes:
+        if modes or info.get("can_virtual"):
             rows.append(("head", "Mac resolution", None, False, ""))
+            if virtual and virtual.get("mirror"):
+                rows.append(("row", f"Matched: {virtual.get('w')} \u00d7 {virtual.get('h')}",
+                             None, True, ""))
+                rows.append(("row", f"Match this window again ({size})", "menu:match", False, ""))
+                rows.append(("row", "Back to the Mac's own screen", "menu:virtual_off", False, ""))
+                modes = []
+            elif info.get("can_virtual") and not virtual:
+                rows.append(("row", f"Match this window ({size})", "menu:match", False, ""))
             for i, mode in enumerate(modes):
                 rows.append(("row", f"{mode.get('w')} \u00d7 {mode.get('h')}", f"menu:mode:{i}",
                              i == info.get("mode"), ""))
@@ -1431,6 +1449,15 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         elif action == "menu:fetch":
             chrome.menu = False
             send({"t": "fetch"})
+        elif action in ("menu:match", "menu:extend"):
+            chrome.menu = False
+            area = area_rect()
+            send({"t": "set", "virtual": {"w": area.w, "h": area.h,
+                                          "mirror": int(action == "menu:match")}})
+            chrome.say("Changing the Mac's display\u2026", 4.0)
+        elif action == "menu:virtual_off":
+            chrome.menu = False
+            send({"t": "set", "virtual": 0})
         elif action.startswith("menu:display:"):
             send({"t": "set", "display": int(action.rsplit(":", 1)[1])})
         elif action.startswith("menu:mode:"):
@@ -1445,6 +1472,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         top, bottom = edges()
         chrome.busy = False
         chrome.pulse = lost
+        chrome.view_size = area.size
         screen.fill(BG)
         if image is not None:
             rect = fit_rect(image.get_size(), area.size).move(area.topleft)
@@ -1675,7 +1703,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             elif first_info and want_sound and chrome.sound_ok:
                 set_sound(True)
         for what, name in notes:
-            chrome.say({"saved": f"Saved {name} to Downloads",
+            chrome.say({"note": name,
+                        "saved": f"Saved {name} to Downloads",
                         "sent": f"{name} is in the Mac's Downloads",
                         "failed": f"The Mac could not save the file ({name})",
                         "none": "Copy files in Finder on the Mac first (Cmd+C)"}[what], 3.5)
