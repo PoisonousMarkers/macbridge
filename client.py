@@ -12,6 +12,7 @@ Host key is Right Ctrl (tap it by itself for the list of shortcuts):
 """
 import argparse
 import ctypes
+import ctypes.wintypes
 import io
 import json
 import math
@@ -511,6 +512,36 @@ class TitleBarHook:
         except Exception:
             pass
         return self.u.CallWindowProcW(self.procs.get(hwnd), hwnd, msg, wparam, lparam)
+
+
+def cursor_point():
+    """The pointer's position on the Windows desktop, in pixels."""
+    point = ctypes.wintypes.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
+def picture_spot(hwnd, point, top, bottom, shape=None):
+    """Where a desktop point falls in another viewer window's picture, as
+    (x, y) from 0 to 1, or None if it is not over that picture. top and bottom
+    are the heights of that window's bars; shape is its picture's (w, h)."""
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    hwnd = wintypes.HWND(hwnd)
+    if not hwnd or not u.IsWindow(hwnd) or u.IsIconic(hwnd):
+        return None
+    client, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+    u.GetClientRect(hwnd, ctypes.byref(client))
+    u.ClientToScreen(hwnd, ctypes.byref(origin))
+    desk = work_area(hwnd)
+    if client.right >= desk.w and client.bottom > desk.h:
+        top = bottom = 0  # full screen: no bars
+    area = pygame.Rect(origin.x, origin.y + top, client.right, max(client.bottom - top - bottom, 1))
+    if shape and shape[0] and shape[1]:
+        area = fit_rect(shape, area.size).move(area.topleft)
+    if not area.collidepoint(point):
+        return None
+    return ((point[0] - area.x) / max(area.w - 1, 1), (point[1] - area.y) / max(area.h - 1, 1))
 
 
 # Standard display sizes offered next to the Mac's own resolutions.
@@ -1621,6 +1652,31 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             x, y = float(x > 0.5), float(y > 0.5)
         return x, y
 
+    other_window = [extra.get("beside") if extra else None]
+
+    def spot(pos):
+        """What to tell the Mac about the pointer at pos: its place in this
+        picture, or, during a drag that has left this window for the other
+        viewer window, its place on the display that one shows."""
+        x, y = norm(pos)
+        if not pressed or sys.platform != "win32" or screen.get_rect().collidepoint(pos):
+            return {"x": x, "y": y}
+        try:
+            if not extra and child is None:
+                return {"x": x, "y": y}
+            if not extra and not ctypes.windll.user32.IsWindow(ctypes.wintypes.HWND(other_window[0])):
+                other_window[0] = ctypes.windll.user32.FindWindowW(
+                    None, f"MacBridge \u2013 {host} \u2013 second display")
+            added = chrome.info.get("virtual") or {}
+            shape = None if extra else (added.get("w"), added.get("h"))
+            there = picture_spot(other_window[0], cursor_point(), chrome.title_h,
+                                 chrome.bar_h if show_bar else 0, shape)
+        except Exception:
+            there = None
+        if there is None:
+            return {"x": x, "y": y}
+        return {"x": there[0], "y": there[1], "o": 1}
+
     def in_chrome(pos):
         top, bottom = edges()
         if chrome.menu and chrome.menu_rect.collidepoint(pos):
@@ -1931,8 +1987,12 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                     else:
                         pressed.discard(e.button)
                     motion = None
-                    x, y = norm(e.pos)
-                    send({"t": "b", "b": e.button, "x": x, "y": y, "d": int(down)})
+                    if not down:
+                        pressed.add(e.button)  # still a drag while its end is placed
+                    place = spot(e.pos)
+                    if not down:
+                        pressed.discard(e.button)
+                    send({"t": "b", "b": e.button, "d": int(down), **place})
             elif e.type == pygame.MOUSEWHEEL:
                 # precise_* carry the fractions of high-resolution wheels and
                 # touchpads; x is a tilt wheel or sideways swipe.
@@ -1980,12 +2040,11 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             # change, a focus switch), let go of it on the Mac too.
             state = pygame.mouse.get_pressed(3)
             for number in [b for b in pressed if b <= 3 and not state[b - 1]]:
+                place = spot(pygame.mouse.get_pos())
                 pressed.discard(number)
-                x, y = norm(pygame.mouse.get_pos())
-                send({"t": "b", "b": number, "x": x, "y": y, "d": 0})
+                send({"t": "b", "b": number, "d": 0, **place})
         if motion is not None:
-            x, y = norm(motion)
-            send({"t": "m", "x": x, "y": y})
+            send({"t": "m", **spot(motion)})
 
         queued, n = rx.take()
         for kind, data in queued:

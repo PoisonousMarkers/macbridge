@@ -732,10 +732,11 @@ class Injector:
     def _move(self, m):
         if self.mon is None:
             return
+        mon = m.get("_mon") or self.mon  # _mon: the other window's display, during a drag
         x = min(max(float(m["x"]), 0.0), 1.0)
         y = min(max(float(m["y"]), 0.0), 1.0)
-        pos = (self.mon["left"] + x * (self.mon["width"] - 1),
-               self.mon["top"] + y * (self.mon["height"] - 1))
+        pos = (mon["left"] + x * (mon["width"] - 1),
+               mon["top"] + y * (mon["height"] - 1))
         if not self.ptr:
             self.mouse.position = pos
         elif pos != self.ptr.pos:  # a click where the pointer already is needs no move
@@ -930,6 +931,9 @@ class Session:
                     self.clip_in(m.get("text"))
                 elif not self.args.view_only:
                     self.active = time.perf_counter()
+                    m.pop("_mon", None)
+                    if m.get("o"):  # a drag carried into the viewer's other window
+                        m["_mon"] = self.other_monitor()
                     try:
                         self.inj.handle(m)
                     except Exception as e:
@@ -1086,6 +1090,27 @@ class Session:
             self.mon_index = number
         print(f"  virtual display {width}x{height}" + (" (mirrored)" if mirror else " (extra)"))
         return ""
+
+    def other_monitor(self):
+        """The display the viewer's other window shows: the added display for
+        the main window, the main window's display for a second window. None
+        if there is no other window."""
+        if self.owner is not None:
+            number = self.owner.mon_index
+        elif self.virtual and not self.virtual[3]:
+            number = self.virtual[4]
+        else:
+            return None
+        known = getattr(self, "_other", None)
+        if known and known[0] == number and time.perf_counter() - known[1] < 1.0:
+            return known[2]
+        try:
+            with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+                mon = dict(sct.monitors[number]) if 1 <= number < len(sct.monitors) else None
+        except Exception:
+            mon = None
+        self._other = (number, time.perf_counter(), mon)
+        return mon
 
     def retarget(self, sessions, work):
         """Run work() (which adds or removes a display) with these sessions'
