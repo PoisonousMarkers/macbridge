@@ -82,6 +82,35 @@ same way. The Mac's user, address and folder are set at the top of that file.
 Right Ctrl is the host key: `Right Ctrl+F` fullscreen, `Right Ctrl+G`
 toggle capture of system keys (Win, Alt+Tab), `Right Ctrl+Q` quit.
 
+## Mouse and scrolling
+
+A Mac expects a trackpad, so the agent translates the PC mouse:
+
+| On the PC | On the Mac |
+| --- | --- |
+| Wheel | Smooth pixel scrolling: each notch glides about 90 pixels over roughly 0.15 s, and spinning the wheel quickly travels further (up to 2.5x). Wheel up scrolls up, whatever "Natural scrolling" is set to on the Mac. |
+| Shift + wheel, or tilting the wheel | Scroll sideways |
+| Ctrl + wheel | Zoom in or out one step per notch (Command-plus / Command-minus) |
+| Side buttons (back / forward) | Back / forward (Command-[ / Command-]) |
+| Double-click, triple-click | Select a word, a line or paragraph |
+| Middle click | Middle click (open a link in a new tab) |
+| Right Ctrl + Up / Down | Mission Control / the current app's windows |
+| Right Ctrl + Left / Right | Previous / next desktop |
+| Right Ctrl + D | Show the desktop |
+
+With system keys captured (the default; `Right Ctrl+G` toggles it), Win+arrow
+keys reach the Mac as Control+arrows and do the same four things. These use
+the standard shortcuts under System Settings > Keyboard > Keyboard Shortcuts >
+Mission Control, which must be enabled there (F11 for Show Desktop).
+
+Agent options to tune the wheel: `--scroll-speed 1.0` (distance multiplier,
+for example 1.5 for longer notches), `--scroll-smooth off|regular|high` (no
+glide, the default, or a longer glide) and `--scroll-reverse`. For the
+background service, pass them to `./macbridge-service.command install`.
+
+Both sides need this version for zoom, the side buttons and the Right Ctrl
+gestures; smooth scrolling and click counts only need the new agent.
+
 ## Clipboard
 
 Text you copy on one machine can be pasted on the other. The PC's clipboard
@@ -91,7 +120,8 @@ are not shared. Start either side with `--no-clipboard` to turn it off.
 ## Agent options
 
 `--fps 60`, `--bitrate 20`, `--no-video`, `--quality 80`, `--monitor 1`,
-`--view-only`, `--port 47800`.
+`--view-only`, `--port 47800`, `--scroll-speed 1.0`,
+`--scroll-smooth regular`, `--scroll-reverse`.
 
 `--stats` prints the achieved frame rate, the time spent in each stage
 (capture, diff, resize, encode, send), the data rate, and how much of the time

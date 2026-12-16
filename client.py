@@ -4,6 +4,9 @@ Host key is Right Ctrl:
   Right Ctrl + F   fullscreen on/off
   Right Ctrl + G   capture system keys (Win, Alt+Tab) on/off
   Right Ctrl + Q   quit
+  Right Ctrl + Up / Down        Mission Control / the current app's windows
+  Right Ctrl + Left / Right     previous / next desktop
+  Right Ctrl + D                show the desktop
 """
 import argparse
 import ctypes
@@ -54,6 +57,12 @@ KEYS = {
 }
 KEYS.update({getattr(pygame, f"K_F{i}"): f"f{i}" for i in range(1, 13)})
 KEYS.update({getattr(pygame, f"K_KP{i}"): str(i) for i in range(10)})
+# Right Ctrl + key: things a Mac does with trackpad gestures.
+GESTURES = {
+    pygame.K_UP: "mission", pygame.K_DOWN: "expose",
+    pygame.K_LEFT: "space_left", pygame.K_RIGHT: "space_right",
+    pygame.K_d: "desktop",
+}
 MODIFIERS = {"cmd", "ctrl", "alt", "alt_r", "shift", "shift_r", "caps_lock"}
 
 
@@ -291,13 +300,22 @@ def run(sock, quit_after=None, clipboard=True, video=True):
             elif e.type == pygame.MOUSEMOTION:
                 motion = e.pos
             elif e.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
-                if e.button in (1, 2, 3):
+                # 1-3 are left, middle, right; 6 and 7 are the side buttons
+                # (back and forward). 4 and 5 are old-style wheel events.
+                if e.button in (1, 2, 3, 6, 7):
                     motion = None
                     x, y = norm(e.pos)
                     send({"t": "b", "b": e.button, "x": x, "y": y,
                           "d": int(e.type == pygame.MOUSEBUTTONDOWN)})
             elif e.type == pygame.MOUSEWHEEL:
-                send({"t": "s", "dx": e.x, "dy": e.y})
+                # precise_* carry the fractions of high-resolution wheels and
+                # touchpads; x is a tilt wheel or sideways swipe.
+                dx = getattr(e, "precise_x", e.x)
+                dy = getattr(e, "precise_y", e.y)
+                if "cmd" in held:  # Ctrl+wheel means zoom on a PC
+                    send({"t": "z", "d": dy})
+                else:
+                    send({"t": "s", "dx": dx, "dy": dy})
             elif e.type in (pygame.KEYDOWN, pygame.KEYUP):
                 down = e.type == pygame.KEYDOWN
                 if e.key == HOST_KEY:
@@ -308,6 +326,8 @@ def run(sock, quit_after=None, clipboard=True, video=True):
                     elif down and e.key == pygame.K_g:
                         grab = not grab
                         set_grab(grab)
+                    elif down and e.key in GESTURES:
+                        send({"t": "act", "a": GESTURES[e.key]})
                     elif down and e.key == pygame.K_f:
                         fullscreen = not fullscreen
                         if fullscreen:

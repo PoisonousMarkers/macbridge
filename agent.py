@@ -26,6 +26,11 @@ from PIL import Image, ImageChops
 from pynput.keyboard import Controller as Keyboard, Key, KeyCode
 from pynput.mouse import Button, Controller as Mouse
 
+try:  # native mouse events on the Mac; pynput covers the rest
+    import Quartz
+except ImportError:
+    Quartz = None
+
 from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
                       VERSION, auth_mac, recv_msg, send_json, send_msg)
 
@@ -279,24 +284,244 @@ def scaled_region(box, src, dst):
             (dx0 * w / dw, dy0 * h / dh, dx1 * w / dw, dy1 * h / dh))
 
 
+class Scroller(threading.Thread):
+    """Plays mouse-wheel notches out as smooth pixel scrolling.
+
+    A Mac expects the fine-grained scrolling of a trackpad. Each notch adds a
+    distance to travel, which is then paid out in small steps that ease out;
+    notches in quick succession travel further, and a notch the other way
+    cancels what is left.
+    """
+
+    NOTCH = 90.0   # pixels for one wheel notch at speed 1 (about 3 lines of text)
+    RATE = 120     # steps a second
+    EASE = {"off": 0.0, "regular": 0.045, "high": 0.09}  # ease-out time constant, s
+    QUICK = 0.12   # notches closer together than this count as a fast spin
+    BOOST = 0.15   # extra distance per notch of a fast spin, up to...
+    BOOST_MAX = 10  # ...this many notches (x2.5)
+    CRAWL = 150.0  # slowest speed in px/s, so the tail of the ease-out ends
+
+    def __init__(self, emit, speed=1.0, smooth="regular", reverse=False):
+        super().__init__(daemon=True)
+        self.emit = emit  # emit(right_px, up_px) with whole numbers
+        self.speed = speed
+        self.tau = self.EASE.get(smooth, self.EASE["regular"])
+        self.reverse = reverse
+        self.cv = threading.Condition()
+        self.left = [0.0, 0.0]   # distance still to travel: [horizontal, vertical]
+        self.carry = [0.0, 0.0]  # fractions of a pixel not yet sent
+        self.last = [-1e9, -1e9]
+        self.streak = [0, 0]
+        self.start()
+
+    def wheel(self, dx, dy):
+        """Add wheel movement in notches (fractions allowed)."""
+        now = time.perf_counter()
+        if self.reverse:
+            dy = -dy
+        with self.cv:
+            for axis, notches in ((0, dx), (1, dy)):
+                if not notches:
+                    continue
+                opposite = self.left[axis] * notches < 0
+                if opposite:  # stop at once and go the other way
+                    self.left[axis] = self.carry[axis] = 0.0
+                if opposite or now - self.last[axis] > self.QUICK:
+                    self.streak[axis] = 0
+                elif abs(notches) >= 1:
+                    self.streak[axis] = min(self.streak[axis] + 1, self.BOOST_MAX)
+                self.last[axis] = now
+                gain = 1 + self.BOOST * self.streak[axis] if abs(notches) >= 1 else 1
+                self.left[axis] += notches * self.NOTCH * self.speed * gain
+            self.cv.notify()
+
+    def halt(self):
+        with self.cv:
+            self.left = [0.0, 0.0]
+            self.carry = [0.0, 0.0]
+
+    def step(self, dt):
+        """Whole pixels to send for a time step of dt seconds."""
+        out = [0, 0]
+        for axis in (0, 1):
+            left = self.left[axis]
+            if not left:
+                continue
+            if self.tau:
+                move = left * (1 - math.exp(-dt / self.tau))
+                floor = min(abs(left), self.CRAWL * dt)
+                if abs(move) < floor:
+                    move = math.copysign(floor, left)
+            else:
+                move = left
+            self.left[axis] = left - move
+            total = self.carry[axis] + move
+            if abs(self.left[axis]) < 0.01:  # finished: send what is owed
+                total, self.left[axis] = round(total), 0.0
+            out[axis] = int(total)
+            self.carry[axis] = total - out[axis] if self.left[axis] else 0.0
+        return out
+
+    def run(self):
+        tick = 1.0 / self.RATE
+        while True:
+            with self.cv:
+                while not (self.left[0] or self.left[1]):
+                    self.cv.wait()
+            before = time.perf_counter() - tick
+            while True:
+                now = time.perf_counter()
+                with self.cv:
+                    if not (self.left[0] or self.left[1]):
+                        break
+                    out = self.step(min(now - before, 0.05))
+                before = now
+                if out[0] or out[1]:
+                    try:
+                        self.emit(out[0], out[1])
+                    except Exception:
+                        pass
+                time.sleep(max(tick - (time.perf_counter() - now), 0.001))
+
+
+class MacPointer:
+    """Mouse events posted straight to macOS, with what a real mouse provides:
+    click counts (so double-click selects a word), drag events while a button
+    is held, the modifier keys that are down, and pixel-precise scrolling."""
+
+    KINDS = None
+
+    def __init__(self):
+        Q = Quartz
+        self.KINDS = {
+            1: (Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp,
+                Q.kCGEventLeftMouseDragged, Q.kCGMouseButtonLeft),
+            2: (Q.kCGEventOtherMouseDown, Q.kCGEventOtherMouseUp,
+                Q.kCGEventOtherMouseDragged, Q.kCGMouseButtonCenter),
+            3: (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp,
+                Q.kCGEventRightMouseDragged, Q.kCGMouseButtonRight),
+        }
+        self.held = []          # buttons down, oldest first
+        self.pos = (0.0, 0.0)
+        self.clicks = 1
+        self.last_down = (None, -1e9, (0.0, 0.0))  # button, time, position
+        try:
+            from AppKit import NSEvent
+            self.double = float(NSEvent.doubleClickInterval())
+        except Exception:
+            self.double = 0.5
+
+    @staticmethod
+    def flags():
+        """Modifier keys down right now, including ones the agent pressed."""
+        return Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateCombinedSessionState)
+
+    def _post(self, kind, button):
+        event = Quartz.CGEventCreateMouseEvent(None, kind, self.pos, button)
+        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGMouseEventClickState, self.clicks)
+        Quartz.CGEventSetFlags(event, self.flags())
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+    def move(self, pos):
+        self.pos = pos
+        if self.held:
+            _, _, dragged, number = self.KINDS[self.held[0]]
+            self._post(dragged, number)
+        else:
+            self._post(Quartz.kCGEventMouseMoved, Quartz.kCGMouseButtonLeft)
+
+    def press(self, button):
+        now = time.perf_counter()
+        last, when, where = self.last_down
+        near = abs(where[0] - self.pos[0]) <= 4 and abs(where[1] - self.pos[1]) <= 4
+        again = last == button and now - when <= self.double and near
+        self.clicks = self.clicks + 1 if again else 1
+        self.last_down = (button, now, self.pos)
+        down, _, _, number = self.KINDS[button]
+        self._post(down, number)
+        if button not in self.held:
+            self.held.append(button)
+
+    def release(self, button):
+        _, up, _, number = self.KINDS[button]
+        self._post(up, number)
+        if button in self.held:
+            self.held.remove(button)
+
+    def scroll(self, right, up):
+        """Scroll by whole pixels. Shift turns a vertical wheel sideways, as on
+        Windows; Shift is then left off the event so macOS does not do it again."""
+        flags = self.flags()
+        if flags & Quartz.kCGEventFlagMaskShift and not right:
+            right, up = -up, 0
+            flags &= ~Quartz.kCGEventFlagMaskShift
+        # Quartz counts up and LEFT as positive.
+        event = Quartz.CGEventCreateScrollWheelEvent(
+            None, Quartz.kCGScrollEventUnitPixel, 2, int(up), int(-right))
+        Quartz.CGEventSetIntegerValueField(event, Quartz.kCGScrollWheelEventIsContinuous, 1)
+        Quartz.CGEventSetFlags(event, flags)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+    @staticmethod
+    def tap(keycode, flags=0):
+        """Press and release a key with exactly these modifiers."""
+        for down in (True, False):
+            event = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
+            Quartz.CGEventSetFlags(event, flags)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+
+# Things a trackpad or Magic Mouse does that a PC mouse cannot: (key code,
+# modifiers). They are the standard macOS shortcuts (System Settings >
+# Keyboard > Keyboard Shortcuts > Mission Control), so they must be enabled there.
+if Quartz is not None:
+    _CMD = Quartz.kCGEventFlagMaskCommand
+    _CTRL_ARROW = (Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskSecondaryFn
+                   | Quartz.kCGEventFlagMaskNumericPad)
+    ACTIONS = {
+        "back": (33, _CMD),            # Command-[
+        "forward": (30, _CMD),         # Command-]
+        "zoom_in": (24, _CMD),         # Command-=
+        "zoom_out": (27, _CMD),        # Command--
+        "mission": (126, _CTRL_ARROW),   # Control-Up: Mission Control
+        "expose": (125, _CTRL_ARROW),    # Control-Down: this app's windows
+        "space_left": (123, _CTRL_ARROW),   # Control-Left
+        "space_right": (124, _CTRL_ARROW),  # Control-Right
+        "desktop": (103, Quartz.kCGEventFlagMaskSecondaryFn),  # F11: show desktop
+    }
+else:
+    ACTIONS = {}
+
+
 class Injector:
     """Turns viewer input messages into real mouse and keyboard events."""
 
-    def __init__(self):
-        self.mouse = Mouse()
+    def __init__(self, args=None):
         self.kb = Keyboard()
         self.mon = None
         self.keys = set()
         self.buttons = set()
+        self.zoom = 0.0
+        self.ptr = MacPointer() if Quartz is not None else None
+        self.mouse = None if self.ptr else Mouse()
+        self.scroller = None
+        if self.ptr:
+            self.scroller = Scroller(self.ptr.scroll,
+                                     speed=getattr(args, "scroll_speed", 1.0),
+                                     smooth=getattr(args, "scroll_smooth", "regular"),
+                                     reverse=getattr(args, "scroll_reverse", False))
 
     def _move(self, m):
         if self.mon is None:
             return
         x = min(max(float(m["x"]), 0.0), 1.0)
         y = min(max(float(m["y"]), 0.0), 1.0)
-        self.mouse.position = (
-            self.mon["left"] + x * (self.mon["width"] - 1),
-            self.mon["top"] + y * (self.mon["height"] - 1))
+        pos = (self.mon["left"] + x * (self.mon["width"] - 1),
+               self.mon["top"] + y * (self.mon["height"] - 1))
+        if not self.ptr:
+            self.mouse.position = pos
+        elif pos != self.ptr.pos:  # a click where the pointer already is needs no move
+            self.ptr.move(pos)
 
     @staticmethod
     def _key(name):
@@ -306,23 +531,64 @@ class Injector:
             return KeyCode.from_char(name)
         return getattr(Key, name, None) if name.isidentifier() else None
 
+    def act(self, name):
+        if self.ptr and name in ACTIONS:
+            self.ptr.tap(*ACTIONS[name])
+
+    def _button(self, m):
+        number, down = m.get("b"), bool(m.get("d"))
+        if number in (6, 7):  # the mouse's side buttons
+            if down:
+                self.act("back" if number == 6 else "forward")
+            return
+        if number not in BUTTONS:
+            return
+        self._move(m)
+        if self.ptr:
+            if down:
+                self.ptr.press(number)
+                self.buttons.add(number)
+            else:
+                self.ptr.release(number)
+                self.buttons.discard(number)
+            return
+        button = BUTTONS[number]
+        if down:
+            self.mouse.press(button)
+            self.buttons.add(button)
+        else:
+            self.mouse.release(button)
+            self.buttons.discard(button)
+
     def handle(self, m):
         t = m.get("t")
         if t == "m":
             self._move(m)
         elif t == "b":
-            button = BUTTONS.get(m.get("b"))
-            if button is None:
-                return
-            self._move(m)
-            if m.get("d"):
-                self.mouse.press(button)
-                self.buttons.add(button)
-            else:
-                self.mouse.release(button)
-                self.buttons.discard(button)
+            self._button(m)
         elif t == "s":
-            self.mouse.scroll(int(m.get("dx", 0)), int(m.get("dy", 0)))
+            dx, dy = float(m.get("dx", 0)), float(m.get("dy", 0))
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                return
+            dx, dy = max(-50.0, min(dx, 50.0)), max(-50.0, min(dy, 50.0))
+            if self.scroller:
+                self.scroller.wheel(dx, dy)
+            else:
+                self.mouse.scroll(int(dx), int(dy))
+        elif t == "z":  # Ctrl+wheel on the PC: zoom, one step per notch
+            amount = float(m.get("d", 0))
+            if not math.isfinite(amount):
+                return
+            if self.zoom * amount < 0:
+                self.zoom = 0.0
+            self.zoom += max(-10.0, min(amount, 10.0))
+            while abs(self.zoom) >= 1:
+                self.act("zoom_in" if self.zoom > 0 else "zoom_out")
+                self.zoom -= math.copysign(1, self.zoom)
+        elif t == "act":
+            name = m.get("a")
+            if name in ("mission", "expose", "space_left", "space_right", "desktop"):
+                self.act(name)
         elif t == "k":
             key = self._key(m.get("k"))
             if key is None:
@@ -337,6 +603,8 @@ class Injector:
             self.release_all()
 
     def release_all(self):
+        if self.scroller:
+            self.scroller.halt()
         for key in list(self.keys):
             try:
                 self.kb.release(key)
@@ -344,7 +612,10 @@ class Injector:
                 pass
         for button in list(self.buttons):
             try:
-                self.mouse.release(button)
+                if self.ptr:
+                    self.ptr.release(button)
+                else:
+                    self.mouse.release(button)
             except Exception:
                 pass
         self.keys.clear()
@@ -373,7 +644,7 @@ class Session:
         self.helper_args = []  # extra helper options (tests)
         self.force = True
         self.always_full = False  # bench.py: treat every grab as a full change
-        self.inj = Injector()
+        self.inj = Injector(args)
         self.stats = stats or Stats(show=getattr(args, "stats", False))
         self.send_lock = threading.Lock()  # frames and clipboard share the socket
         self.clip_lock = threading.Lock()
@@ -805,6 +1076,12 @@ def main():
                     help="always send JPEG, never H.264 video")
     ap.add_argument("--bitrate", type=float, default=20,
                     help="video data rate in Mbit/s (default 20)")
+    ap.add_argument("--scroll-speed", type=float, default=1.0,
+                    help="wheel distance multiplier (default 1.0)")
+    ap.add_argument("--scroll-smooth", choices=("off", "regular", "high"),
+                    default="regular", help="how much wheel scrolling glides")
+    ap.add_argument("--scroll-reverse", action="store_true",
+                    help="swap the wheel's up and down")
     ap.add_argument("--stats", action="store_true",
                     help="print frame rate and per-stage timing every second")
     ap.add_argument("--show-code", action="store_true",
@@ -814,6 +1091,7 @@ def main():
     args = ap.parse_args()
     args.fps = min(max(args.fps, 1), 240)
     args.bitrate = min(max(args.bitrate, 0.5), 200)
+    args.scroll_speed = min(max(args.scroll_speed, 0.1), 10)
     args.clipboard = args.clipboard and CLIPBOARD_OK
 
     CONFIG_DIR.mkdir(exist_ok=True)
