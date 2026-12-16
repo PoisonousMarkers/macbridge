@@ -1208,13 +1208,19 @@ class Chrome:
                           ("row", "Detach from the main window" if self.docked
                            else "Attach to the main window", "menu:dock", False, ""),
                           ("note", "Or drag it away, and back near an edge", None, False, "")]
-            return window + [("head", "This display", None, False, ""),
-                    ("row", f"Fit it to this window ({mine[0]} \u00d7 {mine[1]})",
-                     None if fits else "menu:extend", fits, ""),
-                    ("row", "Remove this display", "menu:virtual_off", False, ""),
-                    ("head", "Files", None, False, ""),
-                    ("row", "Get the files copied on the Mac", "menu:fetch", False, ""),
-                    ("note", "Drop files on this window to send them to the Mac", None, False, "")]
+            now = (virtual.get("w"), virtual.get("h"))
+            sizes = [("row", f"{w} \u00d7 {h}", f"menu:size:{w}x{h}", (w, h) == now, "")
+                     for w, h in COMMON_SIZES]
+            custom = now not in COMMON_SIZES and now != mine and now[0]
+            return window + [
+                ("head", "This display's resolution", None, False, "")] + sizes + [
+                ("row", f"Match this window ({mine[0]} \u00d7 {mine[1]})",
+                 None if fits else "menu:extend", fits, "")] + (
+                [("note", f"Now {now[0]} \u00d7 {now[1]}", None, False, "")] if custom else []) + [
+                ("row", "Remove this display", "menu:virtual_off", False, ""),
+                ("head", "Files", None, False, ""),
+                ("row", "Get the files copied on the Mac", "menu:fetch", False, ""),
+                ("note", "Drop files on this window to send them to the Mac", None, False, "")]
         rows = [("head", "Sound", None, False, "")]
         sound_hint = ("" if self.sound_ok and info.get("audio") else
                       "needs the sounddevice package" if not self.sound_ok else "not available")
@@ -1602,6 +1608,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     image = scaled = None
     fullscreen = False
     fitted = extra is not None  # a second window already has its display's shape
+    shape_shown = None  # second window: the resolution its display had last
+    refit = None        # second window: a new resolution to fit the window to
     host_down = host_tap = False
     held = set()
     pressed = set()  # mouse buttons whose press went to the Mac
@@ -1654,6 +1662,49 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     other_window = [extra.get("beside") if extra else None]
 
+    def sibling():
+        """The other viewer window's handle (main for a second window, second
+        for the main one), or None."""
+        if sys.platform != "win32" or (not extra and child is None):
+            return None
+        u = ctypes.windll.user32
+        if not extra and not u.IsWindow(ctypes.wintypes.HWND(other_window[0])):
+            other_window[0] = u.FindWindowW(None, f"MacBridge \u2013 {host} \u2013 second display")
+        return other_window[0] or None
+
+    focus_tried = [0.0]
+
+    def follow_pointer():
+        """The pointer came over this window while the other viewer window has
+        the keyboard: take it, so the pair works like one desktop and no click
+        is spent on switching windows."""
+        if pressed or time.time() - focus_tried[0] < 0.25:
+            return
+        focus_tried[0] = time.time()
+        try:
+            other = sibling()
+            u = ctypes.windll.user32
+            if other and u.GetForegroundWindow() == other:
+                own = ctypes.wintypes.HWND(pygame.display.get_wm_info().get("window"))
+                if not u.SetForegroundWindow(own):
+                    # Refused: borrow the other window's standing for a moment.
+                    theirs = u.GetWindowThreadProcessId(ctypes.wintypes.HWND(other), None)
+                    ours = ctypes.windll.kernel32.GetCurrentThreadId()
+                    u.AttachThreadInput(ours, theirs, True)
+                    u.SetForegroundWindow(own)
+                    u.AttachThreadInput(ours, theirs, False)
+        except Exception:
+            pass
+
+    def allow_sibling():
+        """Windows only lets a window take the keyboard if the program that
+        has it agrees: agree, for when the pointer moves to the other window."""
+        try:
+            if sibling():
+                ctypes.windll.user32.AllowSetForegroundWindow(ctypes.wintypes.DWORD(0xFFFFFFFF))
+        except Exception:
+            pass
+
     def spot(pos):
         """What to tell the Mac about the pointer at pos: its place in this
         picture, or, during a drag that has left this window for the other
@@ -1662,14 +1713,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if not pressed or sys.platform != "win32" or screen.get_rect().collidepoint(pos):
             return {"x": x, "y": y}
         try:
-            if not extra and child is None:
-                return {"x": x, "y": y}
-            if not extra and not ctypes.windll.user32.IsWindow(ctypes.wintypes.HWND(other_window[0])):
-                other_window[0] = ctypes.windll.user32.FindWindowW(
-                    None, f"MacBridge \u2013 {host} \u2013 second display")
             added = chrome.info.get("virtual") or {}
             shape = None if extra else (added.get("w"), added.get("h"))
-            there = picture_spot(other_window[0], cursor_point(), chrome.title_h,
+            there = picture_spot(sibling(), cursor_point(), chrome.title_h,
                                  chrome.bar_h if show_bar else 0, shape)
         except Exception:
             there = None
@@ -1940,8 +1986,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 host_down = False
                 dirty = True
             elif e.type == pygame.WINDOWFOCUSGAINED:
+                allow_sibling()
                 dirty = True
             elif e.type == pygame.WINDOWLEAVE:
+                allow_sibling()
                 if chrome.hover:
                     chrome.hover, dirty = None, True
             elif e.type == pygame.DROPFILE:
@@ -1949,6 +1997,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                     send_files([e.file])
                     dirty = True
             elif e.type == pygame.MOUSEMOTION:
+                if not pygame.key.get_focused():
+                    follow_pointer()
                 if fullscreen and not pressed:
                     # The strip comes when the pointer touches the top edge near
                     # the middle, and stays while the pointer is on it.
@@ -2076,6 +2126,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             first_info = not chrome.info
             chrome.info, dirty = news, True
             added = news.get("virtual") or None
+            if extra and added and (added.get("w"), added.get("h")) != shape_shown:
+                if shape_shown:  # its resolution changed: fit the window to the new shape
+                    refit = (added.get("w"), added.get("h"))
+                shape_shown = (added.get("w"), added.get("h"))
             if added and added.get("mirror"):
                 added = None
             if child_want and added:
@@ -2140,6 +2194,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                     clip_last = text
                     send({"t": "clip", "text": text})
 
+        if refit and image is not None and not fullscreen:
+            iw, ih = image.get_size()
+            if abs(iw / ih - refit[0] / refit[1]) < 0.02:  # the new shape's picture is here
+                fitted, refit = False, None
         # Fit the window to the Mac's screen shape once, so there are no bars.
         if image is not None and not fitted:
             fitted = True
