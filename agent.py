@@ -868,6 +868,7 @@ class Session:
         self.can_audio = False     # viewer can play sound
         self.audio = False         # viewer wants sound now
         self.sounding = False      # the helper in use was started with sound
+        self.streamed = False      # the helper in use has delivered video
         self.no_sound = False      # capture with sound would not start for this viewer
         self.virtual = None        # (process, width, height, mirror, number) of the added display
         self.owner = None          # second window: the main window's session
@@ -1337,6 +1338,7 @@ class Session:
         helper = getattr(self.args, "helper", None)
         if not helper or not self.video:
             return
+        restarts = 0  # times in a row the helper stopped soon after starting
         while self.alive and self.video:
             while self.alive and self.switching:
                 time.sleep(0.1)  # a display is being added or removed
@@ -1365,6 +1367,7 @@ class Session:
             threading.Thread(target=self.helper_out, args=(proc, packets), daemon=True).start()
             threading.Thread(target=self.helper_err, args=(proc,), daemon=True).start()
             begun = time.perf_counter()
+            self.streamed = False  # set once this helper's video reaches the viewer
             try:
                 ended = self.pump_video(proc, packets, viewport, epoch)
             finally:
@@ -1377,11 +1380,16 @@ class Session:
                     proc.wait(2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-            if ended and self.alive and time.perf_counter() - begun > 8:
+            if time.perf_counter() - begun > 8:
+                restarts = 0
+            if ended and self.alive and self.streamed and restarts < 6:
                 # It had been working: the Mac's displays changed under it
-                # (a display added, removed or resized). Start it again.
+                # (a display added, removed or resized). Start it again, with
+                # sound as before.
+                restarts += 1
                 print("  video helper stopped; starting it again")
                 self.force = True
+                time.sleep(0.5)
                 continue
             if ended and self.alive and self.sounding:
                 # macOS can refuse capture that includes sound even though the
@@ -1455,6 +1463,7 @@ class Session:
             if first:
                 print("  sending H.264 video", flush=True)
             first = False
+            self.streamed = True
             behind = self.sent - self.acked
             if not skipping and behind >= 15:
                 skipping, asked = True, False

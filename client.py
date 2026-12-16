@@ -615,6 +615,15 @@ class Dock:
                      "left" if o[0] - w >= left else None)
         self.place()
 
+    def detach(self):
+        """Let go of the main window and step clear of it, so it is plain to
+        see that the two are apart."""
+        self.side = None
+        r, _ = self.own_rect()
+        step = self.reach * 2
+        self.u.SetWindowPos(self.own, None, r.left + step, r.top + step, 0, 0,
+                            0x0001 | 0x0004 | 0x0010)
+
     def watch(self):
         """Runs in its own thread: follows the main window as it moves, is
         minimised, restored or brought to the front, and notices when it closes."""
@@ -765,6 +774,7 @@ class Chrome:
         self.sound_ok = self.mic_ok = False  # this PC can play / record
         self.view_size = (0, 0)  # the picture area, for "match this window"
         self.extra = False    # this is the second window, showing the added display
+        self.docked = None    # second window: attached to the main one (None: cannot be)
         self.pill = False     # full screen: the control strip is wanted
         self.pill_rect = pygame.Rect(0, 0, 0, 0)
         self.pill_w = int(380 * scale)  # how wide a stretch of the top edge calls it
@@ -1140,7 +1150,10 @@ class Chrome:
             rect = pygame.Rect(x, gap, w, tall)
             glow = self.glide("hover:pill:" + action, 1.0 if self.hover == action else 0.0, 18.0)
             if glow > 0:
-                pygame.draw.rect(layer, (255, 255, 255, int(28 * glow)), rect, border_radius=tall // 2)
+                # A solid colour: drawing a see-through one here would punch a
+                # hole in the strip and show the Mac's picture through it.
+                pygame.draw.rect(layer, self.mix((34, 34, 37), (255, 255, 255), 0.11 * glow), rect,
+                                 border_radius=tall // 2)
             image = self.icon(picture, glyph, BAR_FG)
             layer.blit(image, image.get_rect(midleft=(rect.x + inner, rect.centery)))
             layer.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + int(7 * s), rect.centery)))
@@ -1158,7 +1171,13 @@ class Chrome:
             virtual = info.get("virtual") or {}
             mine = (self.view_size[0] & ~1, self.view_size[1] & ~1)
             fits = (virtual.get("w"), virtual.get("h")) == mine
-            return [("head", "This display", None, False, ""),
+            window = []
+            if self.docked is not None:
+                window = [("head", "This window", None, False, ""),
+                          ("row", "Detach from the main window" if self.docked
+                           else "Attach to the main window", "menu:dock", False, ""),
+                          ("note", "Or drag it away, and back near an edge", None, False, "")]
+            return window + [("head", "This display", None, False, ""),
                     ("row", f"Fit it to this window ({mine[0]} \u00d7 {mine[1]})",
                      None if fits else "menu:extend", fits, ""),
                     ("row", "Remove this display", "menu:virtual_off", False, ""),
@@ -1250,7 +1269,7 @@ class Chrome:
                 if action:
                     glow = self.glide("hover:" + action, 1.0 if self.hover == action else 0.0, 18.0)
                     if glow > 0:
-                        pygame.draw.rect(layer, (255, 255, 255, int(24 * glow)), row,
+                        pygame.draw.rect(layer, self.mix((34, 34, 37), (255, 255, 255), 0.095 * glow), row,
                                          border_radius=int(6 * s))
                     self.menu_rows.append((row.move(box.topleft), action))
                 if ticked:
@@ -1732,6 +1751,12 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                                           "mirror": int(action != "menu:extend")}})
             chrome.say("Opening a second display\u2026" if child_want else
                        "Changing the Mac's display\u2026", 4.0)
+        elif action == "menu:dock" and dock:
+            chrome.menu = False
+            if dock.side:
+                dock.detach()
+            else:
+                dock.attach()
         elif action == "menu:virtual_off":
             chrome.menu = False
             child_want = None
@@ -1751,6 +1776,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         chrome.busy = False
         chrome.pulse = lost
         chrome.view_size = area.size
+        if dock:
+            chrome.docked = bool(dock.side)
         screen.fill(BG)
         if image is not None:
             rect = fit_rect(image.get_size(), area.size).move(area.topleft)
