@@ -27,7 +27,7 @@ BUNDLE(
     version=APP_VERSION,
     info_plist={
         "LSUIElement": True,              # lives in the menu bar, no Dock icon
-        "LSMinimumSystemVersion": "12.3",
+        "LSMinimumSystemVersion": "14.0",
         "NSHighResolutionCapable": True,
         "CFBundleDisplayName": "MacBridge",
     },

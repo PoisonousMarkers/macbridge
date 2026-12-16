@@ -8,9 +8,12 @@ cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
 mkdir -p build dist
 
+# Without a stated target the compilers stamp the helpers for the macOS of the
+# build machine, and they then refuse to start on anything older. macOS 14 is
+# the oldest that capture.swift and the bundled Python both support.
 echo "== native helpers"
-xcrun swiftc -O -swift-version 5 capture.swift -o build/mbcapture
-xcrun clang -fobjc-arc -O2 -framework Foundation -framework CoreGraphics display.m -o build/mbdisplay
+xcrun swiftc -O -swift-version 5 -target arm64-apple-macos14.0 capture.swift -o build/mbcapture
+xcrun clang -fobjc-arc -O2 -mmacosx-version-min=14.0 -framework Foundation -framework CoreGraphics display.m -o build/mbdisplay
 
 echo "== icon"
 ICONSET=build/MacBridge.iconset
@@ -28,6 +31,9 @@ echo "== app"
 # hoc". That is enough for macOS to remember its permissions between launches
 # of the same build, but Gatekeeper still warns on first open.
 echo "== sign (ad hoc)"
+# A checkout inside an iCloud-synced folder (Documents, Desktop) gets Finder
+# attributes on the bundle, and codesign refuses to sign over them.
+xattr -cr dist/MacBridge.app
 codesign --force --deep --sign - dist/MacBridge.app
 codesign --verify --deep dist/MacBridge.app
 

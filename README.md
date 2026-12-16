@@ -43,7 +43,9 @@ Download both from the
 
 **On the Mac:** open `MacBridge.dmg` and drag **MacBridge** onto
 **Applications**, then open it from there. It lives in the menu bar (no Dock
-icon) and its menu shows what it is doing.
+icon) and its menu shows what it is doing. The app needs a Mac with Apple
+silicon and macOS 14 or newer; on an older or Intel Mac, install from this
+folder instead.
 
 - The first time, macOS says it cannot check the app, because it is not
   signed with a paid Apple certificate. Open **System Settings > Privacy &
