@@ -332,6 +332,8 @@ class TitleBarHook:
         self.buttons = []    # rects inside the title bar that take clicks
         self.enabled = True  # off in full screen
         self.sizable = True  # False for a fixed-size window (the launcher)
+        self.aspect = 0.0    # picture width / height to hold while resizing; 0 = free
+        self.chrome_h = 0    # height of our own bars, which sit outside the picture
         self.procs = {}      # window handle -> its original window procedure
         u = self.u = ctypes.windll.user32
         result = ctypes.c_ssize_t
@@ -371,6 +373,29 @@ class TitleBarHook:
         self.u.SetWindowPos(hwnd, 0, x, max(y, desk.y), w, h, 0x0004 | 0x0010)
         pygame.event.pump()
 
+    def keep_shape(self, hwnd, edge, r):
+        """While an edge or corner is dragged, adjust the proposed window so
+        the picture area keeps the Mac's shape (no bars beside the picture)."""
+        outer, inner = self.wintypes.RECT(), self.wintypes.RECT()
+        self.u.GetWindowRect(hwnd, ctypes.byref(outer))
+        self.u.GetClientRect(hwnd, ctypes.byref(inner))
+        extra_w = (outer.right - outer.left) - inner.right
+        extra_h = (outer.bottom - outer.top) - inner.bottom + self.chrome_h
+        w = max(r.right - r.left - extra_w, 320)
+        h = max(r.bottom - r.top - extra_h, 200)
+        if edge in (3, 6):          # top or bottom edge: the height leads
+            w = round(h * self.aspect)
+        else:                       # sides and corners: the width leads
+            h = round(w / self.aspect)
+        if edge in (1, 4, 7):       # left side moves, right stays
+            r.left = r.right - w - extra_w
+        else:
+            r.right = r.left + w + extra_w
+        if edge in (3, 4, 5):       # top moves, bottom stays
+            r.top = r.bottom - h - extra_h
+        else:
+            r.bottom = r.top + h + extra_h
+
     def proc(self, hwnd, msg, wparam, lparam):
         try:
             if self.enabled and msg == self.WM_NCCALCSIZE and wparam:
@@ -383,6 +408,9 @@ class TitleBarHook:
                     top += self.u.GetSystemMetrics(32) + self.u.GetSystemMetrics(92)
                 rect[0].top = top
                 return 0
+            if self.enabled and self.aspect and msg == 0x0214:  # WM_SIZING
+                self.keep_shape(hwnd, wparam, ctypes.cast(lparam, ctypes.POINTER(self.wintypes.RECT))[0])
+                return 1
             if not self.sizable and msg == 0x00A3:
                 return 0  # a fixed-size window ignores double-click to maximise
             if self.enabled and msg == self.WM_NCHITTEST:
@@ -987,6 +1015,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             chrome.draw_title(screen, pygame.key.get_focused(), show_bar)
             if hook:
                 hook.buttons = [r for r, _ in chrome.title_buttons]
+        if hook:  # resizing by hand keeps the Mac's shape
+            hook.chrome_h = top + bottom
+            hook.aspect = image.get_width() / image.get_height() if image is not None else 0.0
         pygame.display.flip()
 
     compose()
