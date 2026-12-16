@@ -6,6 +6,9 @@ machine that happens to be the actual Mac.
 
 - Hardware-encoded H.264 video at up to 60 frames a second, with a JPEG fallback
 - A PC mouse and wheel translated into what a Mac expects from a trackpad
+- The Mac's sound on the PC, and the PC's microphone on the Mac
+- Files both ways: drop them on the window, or fetch what was copied in Finder
+- Switch between the Mac's displays and change its resolution from the PC
 - Two-way text clipboard
 - A one-click Windows launcher that can turn the Mac side on when it is off
 - TLS encryption and a pairing code; no account, no cloud service
@@ -97,8 +100,33 @@ useful for seeing error messages or passing options such as `--no-video`.
   desktop. On the right, the key-capture switch (blue when shortcuts such as
   Alt+Tab go to the Mac) and full screen. Point at a button to see its name.
   Hide or show the bar with its switch in the title bar or `Right Ctrl+B`.
+- **Options** (the sliders button): sound, microphone, which display to show,
+  the Mac's resolution, and files. See "Sound, displays and files" below.
 - **Lost connection:** the window stays open, says so, and reconnects by
   itself when the Mac answers again.
+
+## Sound, displays and files
+
+All of these are in the viewer's **Options** menu (the sliders button in the
+title bar, or in the bottom bar in full screen).
+
+- **Sound:** "Play the Mac's sound here" is on by default. It needs video
+  (not the JPEG fallback) and macOS 13 or newer. The Mac keeps playing through
+  its own speakers too; turn its volume down there if you do not want both.
+  The agent's `--no-audio` switches sound capture off altogether.
+- **Microphone:** "Send this PC's microphone" plays your microphone into a
+  virtual sound device on the Mac, which Mac apps can then use as their
+  microphone. macOS has no such device built in, so install the free
+  [BlackHole 2ch](https://existential.audio/blackhole/) on the Mac once, then
+  choose **BlackHole 2ch** as the input in the Mac app (or in System Settings >
+  Sound > Input).
+- **Display:** with more than one display on the Mac, pick the one to show.
+- **Mac resolution:** changes the resolution of the display being shown, as
+  System Settings > Displays would. It lasts until you log out of the Mac.
+- **Files:** drop files on the viewer window and they land in the Mac's
+  Downloads folder. To bring files the other way, copy them in Finder
+  (Cmd+C) and choose "Get the files copied on the Mac"; they are saved to the
+  PC's Downloads folder. Folders are not sent, only files.
 
 ## Running in the background (start and restart from the PC)
 

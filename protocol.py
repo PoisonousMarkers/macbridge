@@ -11,6 +11,24 @@ Every message is: 1 type byte, 4-byte big-endian length, payload.
       "video": 1 in their "view" message, when the agent can encode video.
       The viewer may send {"t": "key"} to ask for a fresh key frame.
 
+  A = sound: 16-bit little-endian stereo samples at 48 kHz. Sent to viewers
+      that put "audio": 1 in their "view" message, while video is in use and
+      the viewer has sound switched on ({"t": "set", "audio": 1}).
+  X = part of a file being transferred, either way: a 4-byte big-endian
+      transfer number, then the data. A transfer is {"t": "file", "id", "name",
+      "size"}, its X parts, then {"t": "file_end", "id"}; the receiver answers
+      {"t": "file_done", "id", "name", "ok"}. {"t": "fetch"} asks the agent to
+      send the files copied in Finder.
+
+  M = the PC's microphone, viewer to agent, in the same format as A. The agent
+      plays it into a virtual sound device on the Mac (BlackHole), which Mac
+      apps can then pick as their microphone.
+
+The agent describes the Mac in {"t": "info"}: its displays, the one being
+shown, the resolutions that one offers and which is in use, and whether sound
+is available. The viewer changes them with {"t": "set", "display": n},
+{"t": "set", "mode": n} and {"t": "set", "audio": 0 or 1}.
+
 A viewer that puts "hb": 1 in its "view" message sends {"t": "hb"} every two
 seconds; the agent drops it after 15 seconds of silence. A newly paired viewer
 replaces the one being served.
@@ -28,6 +46,11 @@ MSG_JSON = b"J"
 MSG_FRAME = b"F"
 MSG_REGION = b"R"
 MSG_VIDEO = b"V"
+MSG_AUDIO = b"A"
+MSG_FILE = b"X"
+MSG_MIC = b"M"
+FILE_CHUNK = 256 * 1024
+AUDIO_RATE = 48000
 MAX_LEN = 64 * 1024 * 1024
 CLIP_MAX = 1_000_000  # longest clipboard text that is synced
 
@@ -60,6 +83,126 @@ def recv_msg(sock):
     if kind == MSG_JSON:
         return kind, json.loads(payload)
     return kind, payload
+
+
+def safe_name(name):
+    """A file name from the other side, made safe to create in a folder."""
+    name = str(name).replace("\\", "/").split("/")[-1].strip().strip(".")
+    name = "".join(c for c in name if c.isprintable() and c not in '<>:"|?*')
+    return name[:180] or "file"
+
+
+def free_path(folder, name):
+    """A path in folder for name that does not replace an existing file."""
+    from pathlib import Path
+    path = Path(folder) / safe_name(name)
+    count = 1
+    while path.exists():
+        count += 1
+        stem, dot, ext = safe_name(name).rpartition(".")
+        path = Path(folder) / (f"{stem} ({count}).{ext}" if dot and stem else f"{safe_name(name)} ({count})")
+    return path
+
+
+def send_file(sock, lock, number, path, alive=lambda: True):
+    """Send one file as a transfer; lock is held per part so pictures and
+    input keep flowing between parts."""
+    import os
+    size = os.path.getsize(path)
+    with lock:
+        send_json(sock, {"t": "file", "id": number, "name": os.path.basename(path), "size": size})
+    head = struct.pack(">I", number)
+    with open(path, "rb") as source:
+        while alive():
+            part = source.read(FILE_CHUNK)
+            if not part:
+                break
+            with lock:
+                send_msg(sock, MSG_FILE, head + part)
+    with lock:
+        send_json(sock, {"t": "file_end", "id": number})
+
+
+class FileInbox:
+    """Receives transfers into a folder. Feed it every message that is not a
+    picture; it returns a note such as ("saved", name) when there is news."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.open = {}  # transfer number -> (file object, temporary path, final name)
+
+    def message(self, m):
+        from pathlib import Path
+        t = m.get("t")
+        if t == "file":
+            Path(self.folder).mkdir(parents=True, exist_ok=True)
+            final = free_path(self.folder, m.get("name", "file"))
+            part = final.with_name(final.name + ".part")
+            self.open[int(m["id"])] = (open(part, "wb"), part, final)
+            return ("started", final.name)
+        if t == "file_end":
+            entry = self.open.pop(int(m.get("id", -1)), None)
+            if entry:
+                handle, part, final = entry
+                handle.close()
+                part.replace(final)
+                return ("saved", final.name)
+        return None
+
+    def part(self, payload):
+        entry = self.open.get(struct.unpack(">I", payload[:4])[0]) if len(payload) >= 4 else None
+        if entry:
+            entry[0].write(payload[4:])
+
+    def close(self):
+        """Drop transfers that did not finish (the connection went away)."""
+        for handle, part, _ in self.open.values():
+            try:
+                handle.close()
+                part.unlink()
+            except OSError:
+                pass
+        self.open = {}
+
+
+class SoundBuffer:
+    """Sound waiting to be played: filled from the network, emptied by the
+    sound card. Keeps the delay short by dropping old sound if it piles up."""
+
+    FRAME = 4  # bytes per stereo 16-bit sample
+
+    def __init__(self, rate=AUDIO_RATE, start_ms=50, limit_ms=250):
+        import threading
+        self.lock = threading.Lock()
+        self.data = bytearray()
+        self.start = rate * start_ms // 1000 * self.FRAME
+        self.limit = rate * limit_ms // 1000 * self.FRAME
+        self.playing = False
+
+    def push(self, sound):
+        with self.lock:
+            self.data += sound
+            if len(self.data) > self.limit:  # fell behind: jump to the newest
+                del self.data[:len(self.data) - self.start]
+            if len(self.data) >= self.start:
+                self.playing = True
+
+    def pull(self, size):
+        """Exactly size bytes, silence where there is nothing to play."""
+        with self.lock:
+            if not self.playing:
+                return bytes(size)
+            out = bytes(self.data[:size])
+            del self.data[:size]
+            if len(out) < size:  # ran dry: wait for a little to build up again
+                self.playing = False
+                out += bytes(size - len(out))
+            return out
+
+    def clear(self):
+        with self.lock:
+            self.data.clear()
+            self.playing = False
 
 
 def normalize_code(code):

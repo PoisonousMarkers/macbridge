@@ -30,8 +30,14 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from protocol import (APP_VERSION, CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
-                      auth_mac, recv_msg, send_json)
+from protocol import (APP_VERSION, AUDIO_RATE, CLIP_MAX, MSG_AUDIO, MSG_FILE, MSG_FRAME,
+                      MSG_JSON, MSG_MIC, MSG_REGION, MSG_VIDEO, PORT, FileInbox, SoundBuffer,
+                      auth_mac, recv_msg, send_file, send_json, send_msg)
+
+try:  # plays the Mac's sound and records the PC's microphone; optional
+    import sounddevice
+except (ImportError, OSError):
+    sounddevice = None
 
 try:  # H.264 video needs PyAV and NumPy; without them the agent sends JPEG
     import av
@@ -108,9 +114,13 @@ class Receiver(threading.Thread):
     came before them, so none may be dropped.
     """
 
-    def __init__(self, sock):
+    def __init__(self, sock, sound=None, inbox=None):
         super().__init__(daemon=True)
         self.sock = sock
+        self.sound = sound   # SoundBuffer the Mac's sound goes into
+        self.inbox = inbox   # FileInbox for files the Mac sends
+        self.info = None     # the newest {"t": "info"} not yet taken
+        self.notes = []      # file news for the main loop: (what, name)
         self.lock = threading.Lock()
         self.frames = []
         self.unacked = 0
@@ -132,12 +142,48 @@ class Receiver(threading.Thread):
                         self.bytes += len(payload)
                         self.codec = "H.264" if kind == MSG_VIDEO else "JPEG"
                     wake()
-                elif isinstance(payload, dict) and payload.get("t") == "clip":
-                    with self.lock:
-                        self.clip = payload.get("text")
-        except (OSError, ValueError):
+                elif kind == MSG_AUDIO:
+                    if self.sound is not None:
+                        self.sound.push(payload)
+                elif kind == MSG_FILE:
+                    if self.inbox is not None:
+                        self.inbox.part(payload)
+                elif isinstance(payload, dict):
+                    self.control(payload)
+        except (OSError, ValueError, KeyError):
             self.dead = True
+            if self.inbox is not None:
+                self.inbox.close()
             wake()
+
+    def control(self, m):
+        t = m.get("t")
+        note = None
+        if t == "clip":
+            with self.lock:
+                self.clip = m.get("text")
+            return
+        if t == "info":
+            with self.lock:
+                self.info = m
+        elif t in ("file", "file_end") and self.inbox is not None:
+            note = self.inbox.message(m)
+            if note and note[0] != "saved":
+                note = None
+        elif t == "file_done":
+            note = ("sent" if m.get("ok") else "failed", str(m.get("name", "")))
+        elif t == "file_none":
+            note = ("none", "")
+        if note:
+            with self.lock:
+                self.notes.append(note)
+        wake()
+
+    def take_news(self):
+        with self.lock:
+            info, notes = self.info, self.notes
+            self.info, self.notes = None, []
+        return info, notes
 
     def take(self):
         with self.lock:
@@ -444,6 +490,91 @@ class TitleBarHook:
         return self.u.CallWindowProcW(self.procs.get(hwnd), hwnd, msg, wparam, lparam)
 
 
+class Speaker:
+    """Plays the Mac's sound on the PC's default output."""
+
+    def __init__(self):
+        self.buffer = SoundBuffer()
+        self.stream = None
+
+    def start(self):
+        if sounddevice is None or self.stream is not None:
+            return self.stream is not None
+
+        def fill(out, frames, when, status):
+            out[:] = self.buffer.pull(len(out))
+        try:
+            self.stream = sounddevice.RawOutputStream(
+                samplerate=AUDIO_RATE, channels=2, dtype="int16", latency="low", callback=fill)
+            self.stream.start()
+        except Exception:
+            self.stream = None
+        return self.stream is not None
+
+    def stop(self):
+        stream, self.stream = self.stream, None
+        self.buffer.clear()
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
+
+class Microphone:
+    """Records the PC's default microphone and hands the sound to deliver()
+    as 16-bit stereo at 48 kHz, from its own thread."""
+
+    def __init__(self, deliver):
+        self.deliver = deliver
+        self.stream = None
+        self.waiting = None
+
+    def start(self):
+        if sounddevice is None or self.stream is not None:
+            return self.stream is not None
+        import queue
+        self.waiting = waiting = queue.Queue(maxsize=50)
+
+        def heard(data, frames, when, status):
+            mono = bytes(data)
+            both = bytearray(len(mono) * 2)  # the same sound on left and right
+            both[0::4], both[1::4] = mono[0::2], mono[1::2]
+            both[2::4], both[3::4] = mono[0::2], mono[1::2]
+            try:
+                waiting.put_nowait(bytes(both))
+            except queue.Full:
+                pass  # the network is behind: drop rather than build up delay
+
+        def sender():
+            while True:
+                sound = waiting.get()
+                if sound is None:
+                    return
+                self.deliver(sound)
+        try:
+            self.stream = sounddevice.RawInputStream(
+                samplerate=AUDIO_RATE, channels=1, dtype="int16", latency="low",
+                blocksize=AUDIO_RATE // 50, callback=heard)
+            self.stream.start()
+        except Exception:
+            self.stream = None
+            return False
+        threading.Thread(target=sender, daemon=True).start()
+        return True
+
+    def stop(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+            self.waiting.put(None)
+
+
 class Chrome:
     """Everything drawn around the Mac's picture: title bar, bottom bar,
     messages and the shortcut list."""
@@ -473,6 +604,13 @@ class Chrome:
         self.busy = False     # something is still moving: draw another frame soon
         self.toast_shown = ""  # the message being faded out
         self.pulse = False    # make the status dot breathe (checking, reconnecting)
+        self.menu = False     # the options menu is open
+        self.menu_rect = pygame.Rect(0, 0, 0, 0)
+        self.menu_rows = []   # (rect, action) of the open menu
+        self.info = {}        # what the Mac offers: displays, resolutions, sound
+        self.sound = False    # the Mac's sound is playing here
+        self.mic = False      # the PC's microphone is going to the Mac
+        self.sound_ok = self.mic_ok = False  # this PC can play / record
         self.toast = None
         self.toast_until = 0.0
         self.help = False
@@ -537,7 +675,8 @@ class Chrome:
         self.toast, self.toast_until = message, time.time() + seconds
 
     def button_at(self, pos):
-        for rect, action in self.title_buttons + self.buttons:
+        menu = self.menu_rows if self.menu else []
+        for rect, action in menu + self.title_buttons + self.buttons:
             if rect.collidepoint(pos):
                 return action
         return None
@@ -636,7 +775,8 @@ class Chrome:
         dot = self.icon("dot", radius * 2 + 1, color)
         screen.blit(dot, dot.get_rect(center=center))
 
-    def draw_title(self, screen, focused, bar_shown, tools=("help", "bar", "status"), off=()):
+    def draw_title(self, screen, focused, bar_shown, tools=("help", "bar", "menu", "status"),
+                   off=()):
         """A macOS-style title bar: window buttons, centred name, tools.
         Window buttons named in off are shown greyed and do nothing."""
         w, h = screen.get_width(), self.title_h
@@ -686,6 +826,7 @@ class Chrome:
                 self.disc(screen, rect.center, dot, STATUS[self.status])
             else:
                 name = ("bar" if bar_shown else "bar_off") if action == "bar" else action
+                name = "sliders" if name == "menu" else name
                 picture = self.icon(name, glyph, BAR_FG if hot else BAR_MUTED)
                 screen.blit(picture, picture.get_rect(center=rect.center))
             self.title_buttons.append((rect, action))
@@ -720,7 +861,7 @@ class Chrome:
         round_ = tall // 2
         self.buttons = []
         tips = {"mission": "Mission Control", "space_left": "Previous desktop",
-                "space_right": "Next desktop", "full": "Full screen", "help": "Shortcuts",
+                "space_right": "Next desktop", "full": "Full screen", "help": "Shortcuts", "menu": "Options",
                 "grab": "Shortcuts like Alt+Tab go to the Mac" if grab
                         else "Shortcuts like Alt+Tab stay on the PC"}
 
@@ -741,6 +882,7 @@ class Chrome:
         right = [("full", "full", "")]
         if not self.title_h:
             right.insert(0, ("help", "help", ""))
+            right.append(("sliders", "menu", ""))
         for picture, action, _ in right:
             rect = pygame.Rect(x - tall - int(6 * s), top + gap, tall + int(6 * s), tall)
             image = button(rect, picture, action)
@@ -812,6 +954,86 @@ class Chrome:
             layer.blit(tip, tip.get_rect(center=layer.get_rect().center))
             layer.set_alpha(int(255 * shown))
             screen.blit(layer, box)
+
+    def menu_items(self):
+        """Rows of the options menu: (kind, label, action, ticked, hint)."""
+        info = self.info
+        rows = [("head", "Sound", None, False, "")]
+        sound_hint = ("" if self.sound_ok and info.get("audio") else
+                      "needs the sounddevice package" if not self.sound_ok else "not available")
+        rows.append(("row", "Play the Mac's sound here", None if sound_hint else "menu:sound",
+                     self.sound and not sound_hint, sound_hint))
+        mic_hint = ("" if self.mic_ok and info.get("mic") else
+                    "needs the sounddevice package" if not self.mic_ok
+                    else info.get("mic_hint") or "not available on the Mac")
+        rows.append(("row", "Send this PC's microphone", None if mic_hint else "menu:mic",
+                     self.mic and not mic_hint, ""))
+        if mic_hint:
+            rows.append(("note", mic_hint, None, False, ""))
+        displays = info.get("displays") or []
+        if len(displays) > 1:
+            rows.append(("head", "Display", None, False, ""))
+            for d in displays:
+                rows.append(("row", f"{d.get('name')}  {d.get('w')} \u00d7 {d.get('h')}",
+                             f"menu:display:{d.get('i')}", d.get("i") == info.get("display"), ""))
+        modes = info.get("modes") or []
+        if modes:
+            rows.append(("head", "Mac resolution", None, False, ""))
+            for i, mode in enumerate(modes):
+                rows.append(("row", f"{mode.get('w')} \u00d7 {mode.get('h')}", f"menu:mode:{i}",
+                             i == info.get("mode"), ""))
+        rows.append(("head", "Files", None, False, ""))
+        rows.append(("row", "Get the files copied on the Mac", "menu:fetch", False, ""))
+        rows.append(("note", "Drop files on this window to send them to the Mac", None, False, ""))
+        return rows
+
+    def draw_menu(self, screen, area):
+        shown = self.glide("menu", 1.0 if self.menu else 0.0, 16.0, start=0.0)
+        if shown <= 0:
+            self.menu_rows = []
+            return
+        s = self.scale
+        rows = self.menu_items()
+        pad, line = int(10 * s), self.font.get_linesize() + int(10 * s)
+        tick = int(22 * s)
+        width = int(300 * s)
+        for kind, label, _, _, hint in rows:
+            font = self.small if kind != "row" else self.font
+            extra = self.small.size(hint)[0] + pad if hint and kind == "row" else 0
+            width = max(width, font.size(label)[0] + tick + 2 * pad + extra)
+        heights = [line if kind == "row" else int(line * 0.8) for kind, *_ in rows]
+        box = pygame.Rect(0, 0, width, sum(heights) + pad)
+        box.topright = (area.right - int(8 * s), area.y + int(8 * s))
+        box.clamp_ip(area)
+        layer = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(layer, (34, 34, 37, 250), layer.get_rect(), border_radius=int(10 * s))
+        pygame.draw.rect(layer, (70, 70, 76), layer.get_rect(), 1, border_radius=int(10 * s))
+        self.menu_rect, self.menu_rows = box, []
+        y = pad // 2
+        for (kind, label, action, ticked, hint), tall in zip(rows, heights):
+            row = pygame.Rect(int(4 * s), y, width - int(8 * s), tall)
+            if kind == "row":
+                if action:
+                    glow = self.glide("hover:" + action, 1.0 if self.hover == action else 0.0, 18.0)
+                    if glow > 0:
+                        pygame.draw.rect(layer, (255, 255, 255, int(24 * glow)), row,
+                                         border_radius=int(6 * s))
+                    self.menu_rows.append((row.move(box.topleft), action))
+                if ticked:
+                    mark = self.icon("check", int(14 * s), KEYS_FG)
+                    layer.blit(mark, mark.get_rect(center=(pad + tick // 2 - int(3 * s), row.centery)))
+                words = self.text(self.font, label, BAR_FG if action else BAR_MUTED)
+                layer.blit(words, words.get_rect(midleft=(pad + tick, row.centery)))
+                if hint:
+                    more = self.text(self.small, hint, BAR_MUTED)
+                    layer.blit(more, more.get_rect(midright=(width - pad, row.centery)))
+            else:
+                words = self.text(self.small, label.upper() if kind == "head" else label, BAR_MUTED)
+                where = pad if kind == "head" else pad + tick
+                layer.blit(words, words.get_rect(midleft=(where, row.centery + int(2 * s))))
+            y += tall
+        layer.set_alpha(int(255 * shown))
+        screen.blit(layer, (box.x, box.y - int((1 - shown) * 6 * s)))
 
     def draw_toast(self, screen, area):
         if self.toast:
@@ -938,10 +1160,22 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     grab = True
     set_grab(grab)
 
-    rx = Receiver(sock)
+    speaker = Speaker()
+    inbox = FileInbox(Path.home() / "Downloads")
+    rx = Receiver(sock, speaker.buffer, inbox)
     rx.start()
 
     send_lock = threading.Lock()  # the heartbeat thread writes too
+    chrome.sound_ok = chrome.mic_ok = sounddevice is not None
+    want_sound = bool(settings.get("sound", True))
+    transfers = 0    # number of the last file sent to the Mac
+
+    def save_settings():
+        try:
+            VIEW_CFG.parent.mkdir(exist_ok=True)
+            VIEW_CFG.write_text(json.dumps(settings))
+        except OSError:
+            pass
 
     lost = False     # the connection dropped; the window stays and retries
     auto = True      # retry by itself (not after being bumped off repeatedly)
@@ -961,6 +1195,55 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         except OSError:
             rx.dead = True
             wake()
+
+    def send_raw(kind, payload):
+        if lost:
+            return
+        try:
+            with send_lock:
+                send_msg(sock, kind, payload)
+        except OSError:
+            rx.dead = True
+            wake()
+
+    microphone = Microphone(lambda sound: send_raw(MSG_MIC, sound))
+
+    def set_sound(on):
+        """Play the Mac's sound here, or stop."""
+        nonlocal want_sound
+        want_sound = on
+        chrome.sound = bool(on and speaker.start())
+        if not chrome.sound:
+            speaker.stop()
+        send({"t": "set", "audio": int(chrome.sound)})
+
+    def set_mic(on):
+        chrome.mic = bool(on and microphone.start())
+        if not chrome.mic:
+            microphone.stop()
+
+    def send_files(paths):
+        """Send dropped files to the Mac's Downloads folder, one after another."""
+        nonlocal transfers
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
+            chrome.say("Only files can be sent, not folders")
+            return
+        numbers = []
+        for _ in files:
+            transfers += 1
+            numbers.append(transfers)
+        link = sock
+
+        def work():
+            for number, path in zip(numbers, files):
+                try:
+                    send_file(link, send_lock, number, path, lambda: running and not lost)
+                except OSError:
+                    return
+        threading.Thread(target=work, daemon=True).start()
+        name = os.path.basename(files[0]) if len(files) == 1 else f"{len(files)} files"
+        chrome.say(f"Sending {name} to the Mac\u2026", 4.0)
 
     def retry():
         while running and lost and not fresh:
@@ -1020,8 +1303,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     def send_view():
         area = area_rect()
-        send({"t": "view", "w": area.w, "h": area.h,
-              "regions": 1, "video": int(decoder is not None), "hb": 1})
+        send({"t": "view", "w": area.w, "h": area.h, "regions": 1,
+              "video": int(decoder is not None), "audio": int(sounddevice is not None), "hb": 1})
 
     send_view()
 
@@ -1040,6 +1323,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     def in_chrome(pos):
         top, bottom = edges()
+        if chrome.menu and chrome.menu_rect.collidepoint(pos):
+            return True
         return pos[1] < top or pos[1] >= screen.get_height() - bottom
 
     def set_window(size, flags):
@@ -1105,11 +1390,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         nonlocal show_bar, scaled, screen
         show_bar = not show_bar
         chrome.buttons = []
-        try:
-            VIEW_CFG.parent.mkdir(exist_ok=True)
-            VIEW_CFG.write_text(json.dumps({"bar": show_bar}))
-        except OSError:
-            pass
+        settings["bar"] = show_bar
+        save_settings()
         if not show_bar:
             chrome.say("Bottom bar hidden · Right Ctrl + B brings it back")
         if hook and not fullscreen and not hook.u.IsZoomed(pygame.display.get_wm_info().get("window")):
@@ -1136,6 +1418,24 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             pygame.display.iconify()
         elif action == "status":
             pass  # the dot only shows a tip when pointed at
+        elif action == "menu":
+            chrome.menu = not chrome.menu
+        elif action == "menu:sound":
+            set_sound(not chrome.sound)
+            settings["sound"] = want_sound
+            save_settings()
+        elif action == "menu:mic":
+            set_mic(not chrome.mic)
+            if chrome.mic:
+                chrome.say("Microphone on: pick BlackHole 2ch as the microphone in the Mac app", 5.0)
+        elif action == "menu:fetch":
+            chrome.menu = False
+            send({"t": "fetch"})
+        elif action.startswith("menu:display:"):
+            send({"t": "set", "display": int(action.rsplit(":", 1)[1])})
+        elif action.startswith("menu:mode:"):
+            chrome.menu = False
+            send({"t": "set", "mode": int(action.rsplit(":", 1)[1])})
         elif action:
             send({"t": "act", "a": action})
 
@@ -1165,6 +1465,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         chrome.draw_lost(screen, area, lost)
         if bottom:
             chrome.draw_bar(screen, grab)
+        chrome.draw_menu(screen, area)
         chrome.draw_toast(screen, area)
         chrome.draw_help(screen, area)
         if top:
@@ -1197,6 +1498,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 pass
             held.clear()
             pressed.clear()
+            set_mic(False)
+            speaker.buffer.clear()
+            chrome.menu = False
             chrome.status, chrome.stats = "lost", "Not connected"
             chrome.lost = "Trying to reconnect…" if auto else "Click here or press Enter to reconnect"
             if auto:
@@ -1209,8 +1513,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 chrome.lost = "The Mac no longer accepts this pairing code"
             else:
                 sock = new
-                rx = Receiver(sock)
+                rx = Receiver(sock, speaker.buffer, inbox)
                 rx.start()
+                chrome.info = {}  # the Mac says again what it offers
                 decoder = VideoDecoder() if (video and av is not None) else None
                 lost, rejoined, last_quality = False, time.time(), None
                 chrome.status, chrome.stats = "good", ""
@@ -1244,6 +1549,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             elif e.type == pygame.WINDOWLEAVE:
                 if chrome.hover:
                     chrome.hover, dirty = None, True
+            elif e.type == pygame.DROPFILE:
+                if not lost:
+                    send_files([e.file])
+                    dirty = True
             elif e.type == pygame.MOUSEMOTION:
                 outside = in_chrome(e.pos) and not pressed
                 over = chrome.button_at(e.pos) if outside else None
@@ -1256,6 +1565,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 # (back and forward). 4 and 5 are old-style wheel events.
                 if e.button in (1, 2, 3, 6, 7):
                     down = e.type == pygame.MOUSEBUTTONDOWN
+                    if down and chrome.menu and not in_chrome(e.pos) and not pressed:
+                        chrome.menu, armed, dirty = False, None, True  # a click away closes it
+                        continue
                     if down and in_chrome(e.pos) and not pressed:
                         if e.button == 1:  # a click on our own bars stays here
                             armed = chrome.button_at(e.pos)
@@ -1354,6 +1666,21 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if n:
             send({"t": "a", "n": n})
 
+        news, notes = rx.take_news()
+        if news is not None:
+            first_info = not chrome.info
+            chrome.info, dirty = news, True
+            if not news.get("audio"):
+                chrome.sound = False
+            elif first_info and want_sound and chrome.sound_ok:
+                set_sound(True)
+        for what, name in notes:
+            chrome.say({"saved": f"Saved {name} to Downloads",
+                        "sent": f"{name} is in the Mac's Downloads",
+                        "failed": f"The Mac could not save the file ({name})",
+                        "none": "Copy files in Finder on the Mac first (Cmd+C)"}[what], 3.5)
+            dirty = True
+
         now = time.time()
         if clipboard:
             incoming = rx.take_clip()
@@ -1442,6 +1769,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     send({"t": "relall"})
     running = False
+    microphone.stop()
+    speaker.stop()
+    inbox.close()
     for extra in fresh + [sock]:
         try:
             extra.close()

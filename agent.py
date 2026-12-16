@@ -31,8 +31,15 @@ try:  # native mouse events on the Mac; pynput covers the rest
 except ImportError:
     Quartz = None
 
-from protocol import (APP_VERSION, CLIP_MAX, DISCOVER, MSG_FRAME, MSG_JSON, MSG_REGION,
-                      MSG_VIDEO, PORT, VERSION, auth_mac, recv_msg, send_json, send_msg)
+try:  # plays the PC's microphone into a virtual sound device; optional
+    import sounddevice
+except (ImportError, OSError):
+    sounddevice = None
+
+from protocol import (APP_VERSION, AUDIO_RATE, CLIP_MAX, DISCOVER, MSG_AUDIO, MSG_FILE,
+                      MSG_FRAME, MSG_JSON, MSG_MIC, MSG_REGION, MSG_VIDEO, PORT, VERSION,
+                      FileInbox, SoundBuffer, auth_mac, recv_msg, send_file, send_json,
+                      send_msg)
 
 CONFIG_DIR = Path.home() / ".macbridge"
 BUTTONS = {1: Button.left, 2: Button.middle, 3: Button.right}
@@ -135,28 +142,142 @@ def check_permissions():
         print("  then restart the agent.")
 
 
+HELPER_AUDIO = False  # the helper in use understands --audio
+
+
 def capture_helper():
     """Path of the native capture and H.264 helper, compiled on first use.
     None if it cannot be built (no Xcode tools); the agent then sends JPEG."""
+    global HELPER_AUDIO
     if sys.platform != "darwin" or not HELPER_SRC.exists():
         return None
     if HELPER_BIN.exists() and HELPER_BIN.stat().st_mtime >= HELPER_SRC.stat().st_mtime:
+        HELPER_AUDIO = True
         return HELPER_BIN
     print("  Building the video helper (once, about 10 seconds)...", flush=True)
+    fresh = HELPER_BIN.with_name(HELPER_BIN.name + ".new")
+    problem = None
     try:
         HELPER_BIN.parent.mkdir(exist_ok=True)
         built = subprocess.run(
             ["xcrun", "swiftc", "-O", "-swift-version", "5", str(HELPER_SRC),
-             "-o", str(HELPER_BIN)], capture_output=True, text=True, timeout=600)
+             "-o", str(fresh)], capture_output=True, text=True, timeout=600)
+        if built.returncode != 0:
+            lines = (built.stderr or built.stdout).strip().splitlines()
+            errors = [line for line in lines if "error:" in line]
+            problem = (errors or lines or ["swiftc failed"])[0]
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"  Video helper not built ({e!r}); using JPEG.")
+        problem = repr(e)
+    if problem is None:
+        os.replace(fresh, HELPER_BIN)
+        HELPER_AUDIO = True
+        return HELPER_BIN
+    if HELPER_BIN.exists():  # keep the one built from older source: video, no sound
+        print(f"  Video helper not rebuilt ({problem}); using the previous one, without sound.")
+        return HELPER_BIN
+    print(f"  Video helper not built ({problem}); using JPEG. "
+          "Install Xcode or its command line tools for video.")
+    return None
+
+
+def display_id(mon):
+    """The macOS display that an mss monitor (left, top, ...) is."""
+    err, ids, count = Quartz.CGGetActiveDisplayList(16, None, None)
+    for did in list(ids or [])[:count]:
+        bounds = Quartz.CGDisplayBounds(did)
+        if int(bounds.origin.x) == mon["left"] and int(bounds.origin.y) == mon["top"]:
+            return did
+    return Quartz.CGMainDisplayID()
+
+
+def display_modes(did):
+    """The resolutions a display offers, largest first, as (width, height,
+    sharp, mode). Where the display has sharp (HiDPI) modes only those are
+    listed, as in the Mac's own Displays settings."""
+    key = getattr(Quartz, "kCGDisplayShowDuplicateLowResolutionModes", None)
+    modes = Quartz.CGDisplayCopyAllDisplayModes(did, {key: True} if key else None) or []
+    best = {}
+    for mode in modes:
+        if not Quartz.CGDisplayModeIsUsableForDesktopGUI(mode):
+            continue
+        width, height = Quartz.CGDisplayModeGetWidth(mode), Quartz.CGDisplayModeGetHeight(mode)
+        sharp = Quartz.CGDisplayModeGetPixelWidth(mode) > width
+        rank = (sharp, Quartz.CGDisplayModeGetRefreshRate(mode))
+        if (width, height) not in best or rank > best[(width, height)][0]:
+            best[(width, height)] = (rank, mode)
+    found = [(w, h, rank[0], mode) for (w, h), (rank, mode) in best.items()]
+    if any(sharp for _, _, sharp, _ in found):
+        found = [entry for entry in found if entry[2]]
+    return sorted(found, key=lambda entry: (-entry[0], -entry[1]))[:12]
+
+
+def set_display_mode(did, mode):
+    """Switch a display's resolution until logout (the Mac's own setting in
+    System Settings is not rewritten)."""
+    err, config = Quartz.CGBeginDisplayConfiguration(None)
+    if err:
+        return False
+    Quartz.CGConfigureDisplayWithDisplayMode(config, did, mode, None)
+    return Quartz.CGCompleteDisplayConfiguration(config, Quartz.kCGConfigureForSession) == 0
+
+
+def copied_files():
+    """Paths of the files copied in Finder (on the Mac's clipboard)."""
+    from AppKit import NSURL, NSPasteboard
+    urls = NSPasteboard.generalPasteboard().readObjectsForClasses_options_(
+        [NSURL], {"NSPasteboardURLReadingFileURLsOnly": True}) or []
+    paths = [str(url.path()) for url in urls if url.isFileURL()]
+    return [path for path in paths if os.path.isfile(path)]
+
+
+class MicOut:
+    """Plays the PC's microphone into a virtual sound device (BlackHole), which
+    Mac apps can choose as their microphone."""
+
+    def __init__(self):
+        self.stream = None
+        self.buffer = SoundBuffer()
+        self.device = self.find()
+
+    @staticmethod
+    def find():
+        if sounddevice is None:
+            return None
+        try:
+            for index, device in enumerate(sounddevice.query_devices()):
+                if "blackhole" in device["name"].lower() and device["max_output_channels"] >= 2:
+                    return index
+        except Exception:
+            pass
         return None
-    if built.returncode != 0:
-        lines = (built.stderr or built.stdout).strip().splitlines()
-        print(f"  Video helper not built ({lines[-1] if lines else 'swiftc failed'}); "
-              "using JPEG. Install Xcode or its command line tools for video.")
-        return None
-    return HELPER_BIN
+
+    def hint(self):
+        if sounddevice is None:
+            return "Run install-mac.command again on the Mac to add microphone support"
+        if self.device is None:
+            return "Install the free BlackHole 2ch sound device on the Mac first"
+        return ""
+
+    def play(self, sound):
+        if self.device is None:
+            return
+        if self.stream is None:
+            def fill(out, frames, when, status):
+                out[:] = self.buffer.pull(len(out))
+            self.stream = sounddevice.RawOutputStream(
+                samplerate=AUDIO_RATE, channels=2, dtype="int16", device=self.device,
+                latency="low", callback=fill)
+            self.stream.start()
+        self.buffer.push(sound)
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
 
 
 def lan_ip():
@@ -702,6 +823,14 @@ class Session:
         self.heard = time.perf_counter() # last message from the viewer
         self.why = None                  # reason the agent ended the session
         self.want_key = False
+        self.mon_index = getattr(args, "monitor", 1)  # the display being shown
+        self.epoch = 0             # goes up when capture has to start over
+        self.can_audio = False     # viewer can play sound
+        self.audio = False         # viewer wants sound now
+        self.sounding = False      # the helper in use was started with sound
+        self.mic = None            # MicOut, made when the first microphone sound arrives
+        self.inbox = FileInbox(Path.home() / "Downloads")
+        self.outgoing = 0          # number of the last file transfer sent
         self.helper_args = []  # extra helper options (tests)
         self.force = True
         self.always_full = False  # bench.py: treat every grab as a full change
@@ -720,10 +849,20 @@ class Session:
             while self.alive:
                 kind, m = recv_msg(self.conn)
                 self.heard = time.perf_counter()
+                if kind == MSG_FILE and not self.args.view_only:
+                    self.inbox.part(m)
+                    continue
+                if kind == MSG_MIC and not self.args.view_only:
+                    self.mic_in(m)
+                    continue
                 if kind != MSG_JSON or not isinstance(m, dict):
                     continue
                 t = m.get("t")
                 if t == "hb":
+                    continue
+                if t in ("file", "file_end", "fetch", "set"):
+                    if not self.args.view_only:
+                        self.option(t, m)
                     continue
                 if t == "a":
                     with self.cond:
@@ -733,6 +872,7 @@ class Session:
                     self.viewport = (max(int(m["w"]), 64), max(int(m["h"]), 64))
                     self.regions = bool(m.get("regions"))
                     self.video = bool(m.get("video"))
+                    self.can_audio = bool(m.get("audio"))
                     self.heartbeat = bool(m.get("hb"))
                     self.force = True
                     self.viewed.set()
@@ -754,6 +894,115 @@ class Session:
             pass
         finally:
             self.stop()
+
+    # ---------- sound, displays, resolutions, files ----------
+    def tell(self, obj):
+        try:
+            with self.send_lock:
+                send_json(self.conn, obj)
+        except OSError:
+            pass
+
+    def mic_in(self, sound):
+        try:
+            if self.mic is None:
+                self.mic = MicOut()
+            self.mic.play(sound)
+        except Exception as e:
+            if self.mic is not None and self.mic.device is not None:
+                print(f"  microphone playback failed: {e!r}")
+                self.mic.device = None
+
+    def info(self):
+        """What the viewer's options menu needs to know about this Mac."""
+        out = {"t": "info", "display": self.mon_index, "displays": [], "modes": [], "mode": -1,
+               "audio": bool(HELPER_AUDIO and getattr(self.args, "helper", None)
+                             and getattr(self.args, "audio", True) and self.video),
+               "files": 1, "mic": 0, "mic_hint": ""}
+        try:
+            probe = MicOut()
+            out["mic"], out["mic_hint"] = int(probe.device is not None), probe.hint()
+        except Exception:
+            pass
+        try:
+            with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+                monitors = [dict(m) for m in sct.monitors[1:]]
+            for number, mon in enumerate(monitors, 1):
+                name = f"Display {number}"
+                if Quartz is not None and Quartz.CGDisplayIsBuiltin(display_id(mon)):
+                    name = "Built-in display"
+                out["displays"].append({"i": number, "name": name,
+                                        "w": mon["width"], "h": mon["height"]})
+            if Quartz is not None and 1 <= self.mon_index <= len(monitors):
+                did = display_id(monitors[self.mon_index - 1])
+                now = Quartz.CGDisplayCopyDisplayMode(did)
+                current = (Quartz.CGDisplayModeGetWidth(now), Quartz.CGDisplayModeGetHeight(now))
+                for number, (w, h, sharp, _) in enumerate(display_modes(did)):
+                    out["modes"].append({"w": w, "h": h, "sharp": int(sharp)})
+                    if (w, h) == current:
+                        out["mode"] = number
+        except Exception as e:
+            print(f"  could not list displays: {e!r}")
+        return out
+
+    def option(self, t, m):
+        if t in ("file", "file_end"):
+            try:
+                note = self.inbox.message(m)
+            except (OSError, ValueError, KeyError) as e:
+                self.tell({"t": "file_done", "id": m.get("id"), "ok": 0, "name": str(e)})
+                return
+            if note and note[0] == "saved":
+                print(f"  received {note[1]} into Downloads")
+                self.tell({"t": "file_done", "id": m.get("id"), "ok": 1, "name": note[1]})
+        elif t == "fetch":
+            threading.Thread(target=self.fetch, daemon=True).start()
+        elif t == "set":
+            threading.Thread(target=self.change, args=(m,), daemon=True).start()
+
+    def fetch(self):
+        """Send the viewer the files copied in Finder."""
+        try:
+            paths = copied_files()
+        except Exception as e:
+            print(f"  could not read copied files: {e!r}")
+            paths = []
+        if not paths:
+            self.tell({"t": "file_none"})
+            return
+        for path in paths[:50]:
+            self.outgoing += 1
+            try:
+                send_file(self.conn, self.send_lock, self.outgoing, path, lambda: self.alive)
+            except OSError:
+                return
+
+    def change(self, m):
+        """Apply {"t": "set", ...} from the viewer's options menu."""
+        try:
+            if "audio" in m:
+                self.audio = bool(m["audio"])
+                if self.audio and not self.sounding:
+                    self.epoch += 1  # start the helper again, with sound
+            if "display" in m:
+                number = int(m["display"])
+                with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+                    count = len(sct.monitors) - 1
+                if 1 <= number <= count and number != self.mon_index:
+                    self.mon_index = number
+                    self.force = True
+                    self.epoch += 1
+            if "mode" in m and Quartz is not None:
+                did = display_id(self.monitor())
+                modes = display_modes(did)
+                number = int(m["mode"])
+                if 0 <= number < len(modes) and set_display_mode(did, modes[number][3]):
+                    time.sleep(1.0)  # let the display settle before capturing it again
+                    self.force = True
+                    self.epoch += 1
+        except Exception as e:
+            print(f"  option not applied ({m}): {e!r}")
+        self.tell(self.info())
 
     def stop(self):
         self.alive = False
@@ -821,11 +1070,15 @@ class Session:
         encoder. Runs in its own thread so grabbing overlaps encoding."""
         try:
             with (getattr(mss, "MSS", None) or mss.mss)() as sct:
-                mon = sct.monitors[self.args.monitor]
+                index = self.mon_index
+                mon = sct.monitors[index]
                 self.inj.mon = mon
                 last = None
                 due = time.perf_counter()
+                epoch = self.epoch
                 while self.alive:
+                    if self.epoch != epoch:  # another display or resolution was chosen
+                        return self.capture()
                     start = time.perf_counter()
                     shot = sct.grab(mon)
                     raw = shot.bgra
@@ -925,7 +1178,8 @@ class Session:
 
     def monitor(self):
         with (getattr(mss, "MSS", None) or mss.mss)() as sct:
-            return dict(sct.monitors[self.args.monitor])
+            index = self.mon_index if 1 <= self.mon_index < len(sct.monitors) else 1
+            return dict(sct.monitors[index])
 
     def run_video(self):
         """Stream H.264 from the capture helper. Returns when the session ends,
@@ -933,10 +1187,10 @@ class Session:
         helper = getattr(self.args, "helper", None)
         if not helper or not self.video:
             return
-        mon = self.monitor()
-        self.inj.mon = mon
         while self.alive and self.video:
-            viewport = self.viewport
+            mon = self.monitor()
+            self.inj.mon = mon
+            viewport, epoch = self.viewport, self.epoch
             # Video may use the display's real pixels, so a large viewer window
             # gets a sharper picture than the point size mss grabs.
             sharp = pixel_size(mon)
@@ -945,6 +1199,10 @@ class Session:
                    "--fps", str(self.args.fps),
                    "--bitrate", str(int(self.args.bitrate * 1_000_000)),
                    "--origin-x", str(mon["left"]), "--origin-y", str(mon["top"])]
+            self.sounding = bool(self.audio and self.can_audio and HELPER_AUDIO
+                                 and getattr(self.args, "audio", True))
+            if self.sounding:
+                cmd += ["--audio", "1"]
             try:
                 proc = subprocess.Popen(cmd + self.helper_args, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -955,7 +1213,7 @@ class Session:
             threading.Thread(target=self.helper_out, args=(proc, packets), daemon=True).start()
             threading.Thread(target=self.helper_err, args=(proc,), daemon=True).start()
             try:
-                ended = self.pump_video(proc, packets, viewport)
+                ended = self.pump_video(proc, packets, viewport, epoch)
             finally:
                 try:
                     proc.stdin.close()
@@ -984,6 +1242,9 @@ class Session:
                 body = read(length)
                 if len(body) < length or length < 2:
                     break
+                if head[:1] == b"A":
+                    packets.put(("A", 0, body))
+                    continue
                 packets.put((head[:1] == b"K", struct.unpack(">H", body[:2])[0], body[2:]))
         except (OSError, ValueError):
             pass
@@ -997,7 +1258,7 @@ class Session:
         except (OSError, ValueError):
             pass
 
-    def pump_video(self, proc, packets, viewport):
+    def pump_video(self, proc, packets, viewport, epoch):
         """Forward packets until the window size changes (returns False) or the
         helper ends (returns True)."""
         stats = self.stats
@@ -1007,7 +1268,7 @@ class Session:
         first = True
         while self.alive:
             stats.tick()
-            if self.viewport != viewport or not self.video:
+            if self.viewport != viewport or self.epoch != epoch or not self.video:
                 return False
             try:
                 packet = packets.get(timeout=0.2)
@@ -1019,6 +1280,11 @@ class Session:
             if packet is None:
                 return True
             key, late, data = packet
+            if key == "A":  # sound: pass it on unless the viewer is far behind
+                if self.audio and self.sent - self.acked < 15:
+                    with self.send_lock:
+                        send_msg(self.conn, MSG_AUDIO, data)
+                continue
             if first:
                 print("  sending H.264 video", flush=True)
             first = False
@@ -1059,15 +1325,20 @@ class Session:
         threading.Thread(target=self.watchdog, daemon=True).start()
         self.viewed.wait(3)  # sizes and abilities arrive in the first message
         try:
+            self.tell(self.info())
             self.run_video()
             if self.alive:
                 self.force = True
+                self.tell(self.info())  # sound goes with video
                 self.run_jpeg()
         except OSError:
             pass
         finally:
             self.stop()
             self.inj.release_all()
+            self.inbox.close()
+            if self.mic is not None:
+                self.mic.close()
             self.done.set()
 
     def run_jpeg(self):
@@ -1150,6 +1421,8 @@ def main():
                     help="print the pairing code and exit")
     ap.add_argument("--no-clipboard", dest="clipboard", action="store_false",
                     help="do not share the clipboard")
+    ap.add_argument("--no-audio", dest="audio", action="store_false",
+                    help="never capture the Mac's sound")
     args = ap.parse_args()
     args.fps = min(max(args.fps, 1), 240)
     args.bitrate = min(max(args.bitrate, 0.5), 200)

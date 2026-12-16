@@ -5,8 +5,11 @@
 // stdout: packets of [1 byte 'K' key frame | 'P' other][uint32 BE length]
 //         [uint16 BE milliseconds from screen update to encoded][Annex-B H.264]
 //         (length counts the two latency bytes plus the H.264 data)
+//         With --audio 1 also [1 byte 'A'][uint32 BE length][sound: 16-bit
+//         little-endian stereo samples at 48 kHz] (macOS 13 or newer).
 // stdin:  "k\n" asks for a key frame; end of input makes the helper exit.
 // stderr: human-readable errors.
+import CoreAudio
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -29,6 +32,7 @@ struct Options {
     var bitrate = 20_000_000
     var originX = 0
     var originY = 0
+    var audio = 0  // 1: also capture what the Mac plays
     var test = 0  // encode this many generated frames instead of the screen
 }
 
@@ -48,6 +52,7 @@ func parseOptions() -> Options {
         case "--bitrate": o.bitrate = value()
         case "--origin-x": o.originX = value()
         case "--origin-y": o.originY = value()
+        case "--audio": o.audio = value()
         case "--test": o.test = value()
         default: fail("unknown option \(name)", code: 2)
         }
@@ -59,6 +64,85 @@ func parseOptions() -> Options {
 }
 
 func hostNow() -> CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
+
+private let writeLock = NSLock()
+
+/// Writes one whole packet to stdout; video and sound come from different threads.
+func writeAll(_ bytes: [UInt8]) {
+    writeLock.lock()
+    defer { writeLock.unlock() }
+    var done = 0
+    while done < bytes.count {
+        let n = bytes.withUnsafeBytes { write(1, $0.baseAddress! + done, bytes.count - done) }
+        if n < 0 {
+            if errno == EINTR { continue }
+            exit(0)  // the agent went away
+        }
+        done += n
+    }
+}
+
+/// Sends captured sound as an 'A' packet of 16-bit stereo samples.
+func emitAudio(_ sample: CMSampleBuffer) {
+    guard let format = CMSampleBufferGetFormatDescription(sample),
+          let described = CMAudioFormatDescriptionGetStreamBasicDescription(format) else { return }
+    let asbd = described.pointee
+    let frames = CMSampleBufferGetNumSamples(sample)
+    let channels = Int(asbd.mChannelsPerFrame)
+    guard frames > 0, channels > 0, asbd.mBitsPerChannel == 32,
+          asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return }
+    var needed = 0
+    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample, bufferListSizeNeededOut: &needed, bufferListOut: nil, bufferListSize: 0,
+        blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0,
+        blockBufferOut: nil)
+    guard needed > 0 else { return }
+    let raw = UnsafeMutableRawPointer.allocate(
+        byteCount: needed, alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { raw.deallocate() }
+    let list = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+    var block: CMBlockBuffer?
+    guard CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample, bufferListSizeNeededOut: nil, bufferListOut: list, bufferListSize: needed,
+        blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+        flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        blockBufferOut: &block) == noErr else { return }
+    let buffers = UnsafeMutableAudioBufferListPointer(list)
+    let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+    var sources: [UnsafePointer<Float32>] = []  // where the left and right samples start
+    var step = 1
+    for side in 0..<2 {
+        let channel = min(side, channels - 1)
+        if planar {
+            guard channel < buffers.count, let data = buffers[channel].mData,
+                  Int(buffers[channel].mDataByteSize) >= frames * 4 else { return }
+            sources.append(UnsafePointer(data.assumingMemoryBound(to: Float32.self)))
+        } else {
+            guard let data = buffers[0].mData,
+                  Int(buffers[0].mDataByteSize) >= frames * channels * 4 else { return }
+            sources.append(UnsafePointer(data.assumingMemoryBound(to: Float32.self)) + channel)
+            step = channels
+        }
+    }
+    let length = frames * 4
+    var packet = [UInt8](repeating: 0, count: 5 + length)
+    packet[0] = 0x41
+    packet[1] = UInt8(length >> 24 & 255)
+    packet[2] = UInt8(length >> 16 & 255)
+    packet[3] = UInt8(length >> 8 & 255)
+    packet[4] = UInt8(length & 255)
+    var at = 5
+    for frame in 0..<frames {
+        for side in 0..<2 {
+            let value = max(-1.0, min(1.0, sources[side][frame * step]))
+            let whole = UInt16(bitPattern: Int16(value * 32767))
+            packet[at] = UInt8(whole & 255)
+            packet[at + 1] = UInt8(whole >> 8)
+            at += 2
+        }
+    }
+    writeAll(packet)
+}
 
 final class Encoder {
     private var session: VTCompressionSession!
@@ -182,27 +266,12 @@ final class Encoder {
         packet += out
         writeAll(packet)
     }
-
-    private let writeLock = NSLock()
-
-    private func writeAll(_ bytes: [UInt8]) {
-        writeLock.lock()
-        defer { writeLock.unlock() }
-        var done = 0
-        while done < bytes.count {
-            let n = bytes.withUnsafeBytes { write(1, $0.baseAddress! + done, bytes.count - done) }
-            if n < 0 {
-                if errno == EINTR { continue }
-                exit(0)  // the agent went away
-            }
-            done += n
-        }
-    }
 }
 
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let encoder: Encoder
     private let queue = DispatchQueue(label: "macbridge.capture", qos: .userInteractive)
+    private let soundQueue = DispatchQueue(label: "macbridge.sound", qos: .userInteractive)
     private var stream: SCStream?
     private var last: CVPixelBuffer?
     private var lastAt = DispatchTime.now()
@@ -228,9 +297,29 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.scalesToFit = true
         config.preservesAspectRatio = false
         config.queueDepth = 5
+        var sound = false
+        if o.audio != 0 {
+            if #available(macOS 13.0, *) {
+                config.capturesAudio = true
+                config.sampleRate = 48000
+                config.channelCount = 2
+                config.excludesCurrentProcessAudio = true
+                sound = true
+            } else {
+                note("sound needs macOS 13 or newer")
+            }
+        }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        if sound, #available(macOS 13.0, *) {
+            do {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: soundQueue)
+                note("capturing sound")
+            } catch {
+                note("sound not available: \(error.localizedDescription)")
+            }
+        }
         try await stream.startCapture()
         self.stream = stream
         // A still screen sends no frames, so the last picture would stay as
@@ -250,6 +339,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
                 of type: SCStreamOutputType) {
+        if #available(macOS 13.0, *), type == .audio {
+            if sample.isValid { emitAudio(sample) }
+            return
+        }
         guard type == .screen, sample.isValid,
               let list = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
