@@ -1,0 +1,74 @@
+# Builds the installable apps: MacBridge-Setup.exe for Windows and
+# MacBridge.dmg for the Mac. Runs when a version tag (v1.2.3) is pushed, which
+# also publishes them as a release, or by hand from the Actions tab.
+name: Build apps
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install what the build needs
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements-pc.txt pyinstaller
+          choco install innosetup -y --no-progress
+      - name: Build the app
+        run: python -m PyInstaller --noconfirm packaging/windows.spec
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = python -c "from protocol import APP_VERSION; print(APP_VERSION)"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows-installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacBridge-Setup
+          path: dist/MacBridge-Setup.exe
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-14   # Apple silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install what the build needs
+        run: python -m pip install --disable-pip-version-check -r requirements-mac.txt pyinstaller
+      - name: Build the app and the disk image
+        run: PYTHON=python bash packaging/build-mac.sh
+      - name: Check that the app's agent starts
+        run: |
+          dist/MacBridge.app/Contents/MacOS/MacBridge --agent --version
+          dist/MacBridge.app/Contents/MacOS/MacBridge --agent --show-code >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacBridge-dmg
+          path: dist/MacBridge.dmg
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" MacBridge-Setup.exe MacBridge.dmg
+          --repo "$GITHUB_REPOSITORY" --title "MacBridge $GITHUB_REF_NAME" --generate-notes

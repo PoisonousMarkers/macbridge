@@ -558,7 +558,9 @@ class App:
     def open_viewer(self):
         if self.viewer:
             return
-        self.viewer = subprocess.Popen([pythonw(), str(HERE / "client.py")], cwd=HERE,
+        command = ([sys.executable, "--viewer"] if getattr(sys, "frozen", False)  # the packaged app
+                   else [pythonw(), str(HERE / "client.py")])
+        self.viewer = subprocess.Popen(command, cwd=HERE,
                                        stderr=subprocess.PIPE, creationflags=NO_WINDOW)
         self.window.hide()
 

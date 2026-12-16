@@ -88,11 +88,19 @@ def key_name(key):
 ENDED = {"lost": False}  # how the last run() ended, for a second window's exit code
 
 
+def viewer_command():
+    """The start of a command line that runs the viewer: from the source files
+    with this Python, or, in the packaged app, the app itself."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--viewer"]
+    return [sys.executable, str(Path(__file__).resolve())]
+
+
 def open_second_window(host, port, beside, size):
     """Start another viewer that shows the Mac's added display, placed against
     the window `beside`. Returns the process."""
-    command = [sys.executable, str(Path(__file__).resolve()), host, "--port", str(port),
-               "--extra", "--beside", str(int(beside or 0)), "--size", f"{size[0]}x{size[1]}"]
+    command = viewer_command() + [host, "--port", str(port), "--extra", "--beside",
+                                  str(int(beside or 0)), "--size", f"{size[0]}x{size[1]}"]
     # All three given: started without a console (from the launcher) there are
     # no handles to pass on, and Windows refuses to start the process otherwise.
     return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

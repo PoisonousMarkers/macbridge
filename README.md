@@ -32,6 +32,50 @@ PC (`client.py`, started by `launcher.pyw`).
 
 ## Install
 
+There are two ways: the apps (nothing else to install), or from this folder
+(needs Python on both machines; this is the way to go if you want to change
+the code).
+
+### The apps
+
+Download both from the
+[Releases page](https://github.com/PoisonousMarkers/macbridge/releases).
+
+**On the Mac:** open `MacBridge.dmg` and drag **MacBridge** onto
+**Applications**, then open it from there. It lives in the menu bar (no Dock
+icon) and its menu shows what it is doing.
+
+- The first time, macOS says it cannot check the app, because it is not
+  signed with a paid Apple certificate. Open **System Settings > Privacy &
+  Security**, scroll down and choose **Open Anyway** (on older versions of
+  macOS: right-click the app and choose **Open**).
+- macOS then asks for two permissions, Screen & System Audio Recording and
+  Accessibility. Switch **MacBridge** on in both; the menu has a shortcut to
+  each page, and an entry to restart once both are on.
+- **Show the pairing code** in the menu gives the code the PC asks for.
+- It opens by itself at login; **Open at login** in the menu switches that off.
+- After installing a newer version, macOS asks for the two permissions again.
+  That is also a consequence of the app not being signed.
+- If you used `install-mac.command` on this Mac before, remove that version
+  first (`./macbridge-service.command uninstall`): two agents cannot share
+  the connection.
+
+**On the PC:** run `MacBridge-Setup.exe`. Windows may show "Windows protected
+your PC" for the same reason (not signed): choose **More info > Run anyway**.
+It installs for your user only, without an administrator prompt, adds
+MacBridge to the Start menu, and can be removed from **Settings > Apps**.
+
+Then pick your Mac in MacBridge and type the pairing code, as in step 3 below.
+
+The apps are built by GitHub from this repository
+(`.github/workflows/build.yml`) whenever a version tag such as `v1.0.0` is
+pushed. To build them yourself: `python -m PyInstaller --noconfirm
+packaging/windows.spec` on Windows (then Inno Setup with
+`packaging/windows-installer.iss` for the installer), and
+`packaging/build-mac.sh` on a Mac.
+
+### From this folder
+
 Get this folder onto both machines first (`git clone`, or GitHub's
 **Code > Download ZIP**).
 
@@ -58,6 +102,51 @@ segment, so across a VPN you always type the address.
 
 To run the agent by hand in a Terminal window instead of in the background,
 use `./start-agent.command`; it prints the address and pairing code itself.
+
+### Installing without questions (over SSH, or from a script)
+
+Both sides also have an installer that asks nothing, prints plain lines and
+ends with an exit code. Each downloads MacBridge itself if it is not run from
+a copy of it.
+
+On the Mac (into `~/MacBridge`):
+
+```
+curl -fsSL https://raw.githubusercontent.com/PoisonousMarkers/macbridge/main/install-mac-headless.sh | bash
+```
+
+- It ends with exit code 0 when the Mac is ready, 2 when it is installed but
+  the two macOS permissions are still off, 1 when it failed.
+- macOS does not let any program switch on Screen Recording or Accessibility
+  for itself, so those two switches still need a person at the Mac, once.
+  The same goes for Apple's command line tools if Python is missing.
+- Someone has to be logged in at the Mac's screen: the agent runs in that
+  login session.
+- The pairing code is not printed unless you add `--show-code`
+  (`... | bash -s -- --show-code`); otherwise it prints the command that
+  shows it. `--dir PATH` chooses the folder, and anything after `--` goes to
+  the agent (for example `-- --no-audio`).
+
+On the PC, in PowerShell (into `%USERPROFILE%\MacBridge`):
+
+```
+irm https://raw.githubusercontent.com/PoisonousMarkers/macbridge/main/install-windows-headless.ps1 | iex
+```
+
+or, from a copy of MacBridge, with options:
+
+```
+powershell -ExecutionPolicy Bypass -File install-windows-headless.ps1 -Mac my-mac.local -Start
+```
+
+- `-Mac ADDRESS` saves the Mac so MacBridge does not ask for it. The pairing
+  code is taken from the environment variable `MACBRIDGE_CODE` (or `-Code`,
+  which leaves it in the command history); without one, MacBridge asks for it
+  the first time.
+- `-NoShortcuts` leaves the Desktop and Start menu alone, `-Start` opens
+  MacBridge when done, `-Dir PATH` chooses the folder.
+- `-InstallPython` installs Python with winget if it is missing, accepting
+  winget's agreements for you. Without it, a missing Python is an error.
 
 ## Using it
 
@@ -108,7 +197,8 @@ useful for seeing error messages or passing options such as `--no-video`.
 ## Sound, displays and files
 
 All of these are in the viewer's **Options** menu (the sliders button in the
-title bar, or in the bottom bar in full screen).
+title bar). In full screen, touch the top centre of the screen: a small strip
+drops down with Exit full screen, Options and Shortcuts.
 
 - **Sound:** "Play the Mac's sound here" is on by default. It needs video
   (not the JPEG fallback) and macOS 13 or newer. The Mac keeps playing through
@@ -123,7 +213,9 @@ title bar, or in the bottom bar in full screen).
 - **Display:** with more than one display on the Mac, pick the one to show.
 - **Mac resolution:** changes the resolution of the display being shown, as
   System Settings > Displays would. It lasts until you log out of the Mac.
-  The list only goes as high as the Mac's own screen allows.
+  The Mac's own resolutions come first (one per width). Below them are the
+  standard sizes its screen does not have (2560 x 1440, 1920 x 1080,
+  1600 x 900, 1280 x 720); those use the virtual display described next.
 - **Match this window:** gives the Mac a virtual display exactly the size of
   the viewer's picture and makes the Mac's own screen mirror it, so the whole
   desktop takes that size (go full screen first to match your monitor). The
@@ -134,10 +226,18 @@ title bar, or in the bottom bar in full screen).
   extra screen beside the Mac's own, shown in a second MacBridge window. The
   second window opens attached to the first. Drag it away to use it on its own
   (on another monitor, or full screen there), or drag it back near any edge of
-  the first window and it attaches again and moves with it. Its own Options
-  menu can fit the display to the window's size or remove it; closing the
-  window removes the display too. Sound, the microphone and the clipboard
-  stay with the first window.
+  the first window and it attaches again and moves with it. Its Options menu
+  has the same as two buttons: "Detach from the main window" and "Attach to
+  the main window".
+  - The second display has its own resolution: its Options menu lists the
+    standard sizes and "Match this window". Changing it recreates the display
+    on the Mac, so Mac windows on it move back to the main display.
+  - Drag a Mac window from one MacBridge window into the other: keep the
+    button held and move over the other window's picture.
+  - The keyboard follows the pointer between the two windows, so no click is
+    needed to switch.
+  - Closing the second window, or "Remove this display", takes the display
+    away. Sound, the microphone and the clipboard stay with the first window.
   Both of these use a part of macOS that Apple does not document, so a future
   macOS update could stop them working; nothing else depends on them.
 - **Files:** drop files on the viewer window and they land in the Mac's
@@ -324,6 +424,9 @@ do not trust, such as public Wi-Fi, stop it
 | File | What it is |
 | --- | --- |
 | `install-mac.command`, `install-windows.bat` | one-time setup for each side |
+| `install-mac-headless.sh`, `install-windows-headless.ps1` | the same setup with no questions, for SSH and scripts |
+| `macbridge_app.py`, `macbridge_mac.py` | what the packaged Windows app and Mac menu-bar app start with |
+| `packaging/`, `.github/workflows/build.yml` | recipes that build `MacBridge-Setup.exe` and `MacBridge.dmg` |
 | `agent.py`, `capture.swift`, `display.m` | the Mac agent and its screen-capture and virtual-display helpers |
 | `launcher.pyw`, `client.py` | the Windows launcher and viewer |
 | `protocol.py` | what the two sides say to each other |

@@ -147,8 +147,19 @@ DISPLAY_SRC = Path(__file__).resolve().with_name("display.m")
 DISPLAY_BIN = HELPER_BIN.with_name("mbdisplay")
 
 
+def packaged(name):
+    """A helper program that came built inside the packaged app (MacBridge.app),
+    or None when running from the source files."""
+    if not getattr(sys, "frozen", False):
+        return None
+    path = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / name
+    return path if path.exists() else None
+
+
 def display_helper():
     """Path of the virtual-display helper, compiled on first use, or None."""
+    if packaged("mbdisplay"):
+        return packaged("mbdisplay")
     if sys.platform != "darwin" or not DISPLAY_SRC.exists():
         return None
     if DISPLAY_BIN.exists() and DISPLAY_BIN.stat().st_mtime >= DISPLAY_SRC.stat().st_mtime:
@@ -174,6 +185,9 @@ def capture_helper():
     """Path of the native capture and H.264 helper, compiled on first use.
     None if it cannot be built (no Xcode tools); the agent then sends JPEG."""
     global HELPER_AUDIO
+    if packaged("mbcapture"):
+        HELPER_AUDIO = True
+        return packaged("mbcapture")
     if sys.platform != "darwin" or not HELPER_SRC.exists():
         return None
     if HELPER_BIN.exists() and HELPER_BIN.stat().st_mtime >= HELPER_SRC.stat().st_mtime:
@@ -970,7 +984,8 @@ class Session:
                              and getattr(self.args, "audio", True) and self.video
                              and not self.no_sound),
                "files": 1, "mic": 0, "mic_hint": "", "virtual": 0,
-               "can_virtual": int(sys.platform == "darwin" and DISPLAY_SRC.exists())}
+               "can_virtual": int(sys.platform == "darwin"
+                                  and bool(packaged("mbdisplay") or DISPLAY_SRC.exists()))}
         if self.owner is not None:  # a second window shows the added display and nothing else
             virtual = self.owner.virtual
             out.update(extra=1, audio=False)
