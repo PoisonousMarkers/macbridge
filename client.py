@@ -1,7 +1,9 @@
 """MacBridge viewer: run this on the PC. Shows the Mac in a window.
 
-Host key is Right Ctrl:
+The status bar under the picture has buttons for the common actions.
+Host key is Right Ctrl (tap it by itself for the list of shortcuts):
   Right Ctrl + F   fullscreen on/off
+  Right Ctrl + B   show or hide the bottom bar
   Right Ctrl + G   capture system keys (Win, Alt+Tab) on/off
   Right Ctrl + Q   quit
   Right Ctrl + Up / Down        Mission Control / the current app's windows
@@ -12,6 +14,7 @@ import argparse
 import ctypes
 import io
 import json
+import math
 import os
 import secrets
 import socket
@@ -37,7 +40,6 @@ except ImportError:
 
 CONFIG = Path.home() / ".macbridge" / "client.json"
 HOST_KEY = pygame.K_RCTRL
-TITLE = "MacBridge  |  Right Ctrl+F fullscreen  |  Right Ctrl+Q quit"
 
 # PC key -> Mac key. Ctrl acts as Command so Ctrl+C / Ctrl+V / Ctrl+T work
 # the way they do on Windows; the Windows key acts as Mac Control.
@@ -111,6 +113,8 @@ class Receiver(threading.Thread):
         self.lock = threading.Lock()
         self.frames = []
         self.unacked = 0
+        self.bytes = 0    # picture data received, for the status bar
+        self.codec = ""
         self.clip = None
         self.dead = False
 
@@ -124,6 +128,8 @@ class Receiver(threading.Thread):
                             self.frames.clear()  # a whole picture: older ones are moot
                         self.frames.append((kind, payload))
                         self.unacked += 1
+                        self.bytes += len(payload)
+                        self.codec = "H.264" if kind == MSG_VIDEO else "JPEG"
                     wake()
                 elif isinstance(payload, dict) and payload.get("t") == "clip":
                     with self.lock:
@@ -220,15 +226,549 @@ def fit_rect(image_size, window_size):
     return pygame.Rect((ww - w) // 2, (wh - h) // 2, w, h)
 
 
-def run(sock, quit_after=None, clipboard=True, video=True):
+BG = (16, 17, 20)
+BAR_BG = (24, 26, 31)
+BAR_LINE = (44, 48, 58)
+BAR_FG = (222, 226, 232)
+BAR_MUTED = (140, 147, 158)
+BTN_BG = (38, 42, 51)
+BTN_HOVER = (58, 64, 78)
+GOOD = (63, 185, 80)
+STATUS = {"good": GOOD, "weak": (254, 188, 46), "lost": (255, 95, 87)}
+TITLE_BG = (40, 40, 43)          # a dark macOS window's title bar
+TITLE_BG_IDLE = (32, 32, 34)
+LIGHTS = {"close": (255, 95, 87), "min": (254, 188, 46), "full": (40, 200, 64)}
+LIGHT_IDLE = (78, 78, 82)
+VIEW_CFG = Path.home() / ".macbridge" / "viewer.json"
+HELP = [
+    ("Right Ctrl + F", "Full screen on / off"),
+    ("Right Ctrl + B", "Show or hide the bottom bar"),
+    ("Right Ctrl + G", "Send Windows key and Alt+Tab to the Mac, or keep them here"),
+    ("Right Ctrl + Up / Down", "Mission Control / this app's windows"),
+    ("Right Ctrl + Left / Right", "Previous / next desktop"),
+    ("Right Ctrl + D", "Show the desktop"),
+    ("Right Ctrl + Q", "Disconnect"),
+    ("Ctrl / Win / Alt", "Act as Command / Control / Option"),
+    ("Ctrl + wheel", "Zoom"),
+    ("Shift + wheel", "Scroll sideways"),
+]
+
+
+def link_quality(sock):
+    """(round trip in ms, bytes resent, stalls) for this connection, from
+    Windows' own TCP statistics; None where those are not available."""
+    try:
+        c = ctypes
+
+        class Info(c.Structure):  # TCP_INFO_v0
+            _fields_ = [("State", c.c_uint32), ("Mss", c.c_uint32),
+                        ("ConnectionTimeMs", c.c_uint64), ("Timestamps", c.c_ubyte),
+                        ("RttUs", c.c_uint32), ("MinRttUs", c.c_uint32),
+                        ("BytesInFlight", c.c_uint32), ("Cwnd", c.c_uint32),
+                        ("SndWnd", c.c_uint32), ("RcvWnd", c.c_uint32),
+                        ("RcvBuf", c.c_uint32), ("BytesOut", c.c_uint64),
+                        ("BytesIn", c.c_uint64), ("BytesReordered", c.c_uint32),
+                        ("BytesRetrans", c.c_uint32), ("FastRetrans", c.c_uint32),
+                        ("DupAcksIn", c.c_uint32), ("TimeoutEpisodes", c.c_uint32),
+                        ("SynRetrans", c.c_ubyte)]
+
+        info, version, got = Info(), c.c_uint32(0), c.c_uint32(0)
+        failed = c.windll.ws2_32.WSAIoctl(
+            c.c_size_t(sock.fileno()), 0xD8000027, c.byref(version), 4,
+            c.byref(info), c.sizeof(info), c.byref(got), None, None)
+        if not failed:
+            return info.RttUs / 1000, info.BytesRetrans, info.TimeoutEpisodes
+    except Exception:
+        pass
+    return None
+
+
+def work_area(hwnd=None):
+    """The usable part of the monitor the window (or else the pointer) is on."""
+    try:
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                        ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+        u = ctypes.windll.user32
+        u.MonitorFromWindow.restype = u.MonitorFromPoint.restype = ctypes.c_void_p
+        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        if hwnd:
+            monitor = u.MonitorFromWindow(hwnd, 2)
+        else:
+            point = wintypes.POINT()
+            u.GetCursorPos(ctypes.byref(point))
+            monitor = u.MonitorFromPoint(point, 2)
+        info = Info()
+        info.size = ctypes.sizeof(Info)
+        if u.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            r = info.work
+            return pygame.Rect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    except Exception:
+        pass
+    try:
+        return pygame.Rect((0, 0), pygame.display.get_desktop_sizes()[0])
+    except (pygame.error, IndexError):
+        return pygame.Rect(0, 0, 1920, 1080)
+
+
+class TitleBarHook:
+    """Windows only: takes the native title bar away so the viewer can draw
+    its own, while Windows still does the dragging, edge resizing, snapping,
+    double-click maximise and the window shadow."""
+
+    WM_NCCALCSIZE, WM_NCHITTEST = 0x0083, 0x0084
+    HTCLIENT, HTCAPTION, HTTOP, HTTOPLEFT, HTTOPRIGHT = 1, 2, 12, 13, 14
+
+    def __init__(self):
+        from ctypes import wintypes
+        self.wintypes = wintypes
+        self.height = 0      # height of the drawn title bar, in pixels
+        self.grip = 6        # top edge strip that resizes the window
+        self.buttons = []    # rects inside the title bar that take clicks
+        self.enabled = True  # off in full screen
+        self.sizable = True  # False for a fixed-size window (the launcher)
+        self.procs = {}      # window handle -> its original window procedure
+        u = self.u = ctypes.windll.user32
+        result = ctypes.c_ssize_t
+        args = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+        u.CallWindowProcW.restype = result
+        u.CallWindowProcW.argtypes = [ctypes.c_void_p] + args
+        u.DefWindowProcW.restype = result
+        u.DefWindowProcW.argtypes = args
+        u.SetWindowLongPtrW.restype = ctypes.c_void_p
+        u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        self.callback = ctypes.WINFUNCTYPE(result, *args)(self.proc)  # keep alive
+
+    def attach(self):
+        """Hook the current pygame window (a new one may appear after set_mode)."""
+        hwnd = pygame.display.get_wm_info().get("window")
+        if not hwnd or hwnd in self.procs:
+            return
+        self.procs[hwnd] = self.u.SetWindowLongPtrW(
+            hwnd, -4, ctypes.cast(self.callback, ctypes.c_void_p))
+        # Make Windows recalculate the frame with our rules.
+        self.u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
+
+    def resize(self, w, h, center=False):
+        """Give the window exactly this inner size, kept on its monitor."""
+        hwnd = pygame.display.get_wm_info().get("window")
+        outer, inner = self.wintypes.RECT(), self.wintypes.RECT()
+        self.u.GetWindowRect(hwnd, ctypes.byref(outer))
+        self.u.GetClientRect(hwnd, ctypes.byref(inner))
+        w += (outer.right - outer.left) - inner.right
+        h += (outer.bottom - outer.top) - inner.bottom
+        desk = work_area(hwnd)
+        if center:
+            x, y = desk.x + (desk.w - w) // 2, desk.y + (desk.h - h) // 2
+        else:
+            x = min(max(outer.left, desk.x), max(desk.right - w, desk.x))
+            y = min(max(outer.top, desk.y), max(desk.bottom - h, desk.y))
+        self.u.SetWindowPos(hwnd, 0, x, max(y, desk.y), w, h, 0x0004 | 0x0010)
+        pygame.event.pump()
+
+    def proc(self, hwnd, msg, wparam, lparam):
+        try:
+            if self.enabled and msg == self.WM_NCCALCSIZE and wparam:
+                # Default frame on the sides and bottom (so edge resizing is
+                # native), nothing at the top: the picture area reaches the top.
+                rect = ctypes.cast(lparam, ctypes.POINTER(self.wintypes.RECT))
+                top = rect[0].top
+                self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+                if self.u.IsZoomed(hwnd):  # maximised windows hang over the edge
+                    top += self.u.GetSystemMetrics(32) + self.u.GetSystemMetrics(92)
+                rect[0].top = top
+                return 0
+            if not self.sizable and msg == 0x00A3:
+                return 0  # a fixed-size window ignores double-click to maximise
+            if self.enabled and msg == self.WM_NCHITTEST:
+                hit = self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+                if hit != self.HTCLIENT:
+                    # A fixed-size window's edges are plain border, not grips.
+                    return hit if self.sizable or not 10 <= hit <= 17 else 18
+                point = self.wintypes.POINT(ctypes.c_short(lparam & 0xFFFF).value,
+                                            ctypes.c_short((lparam >> 16) & 0xFFFF).value)
+                self.u.ScreenToClient(hwnd, ctypes.byref(point))
+                if self.sizable and point.y < self.grip and not self.u.IsZoomed(hwnd):
+                    client = self.wintypes.RECT()
+                    self.u.GetClientRect(hwnd, ctypes.byref(client))
+                    if point.x < self.grip * 2:
+                        return self.HTTOPLEFT
+                    if point.x >= client.right - self.grip * 2:
+                        return self.HTTOPRIGHT
+                    return self.HTTOP
+                if point.y < self.height:
+                    if any(r.collidepoint(point.x, point.y) for r in self.buttons):
+                        return self.HTCLIENT
+                    return self.HTCAPTION  # Windows drags the window from here
+                return self.HTCLIENT
+        except Exception:
+            pass
+        return self.u.CallWindowProcW(self.procs.get(hwnd), hwnd, msg, wparam, lparam)
+
+
+class Chrome:
+    """Everything drawn around the Mac's picture: title bar, bottom bar,
+    messages and the shortcut list."""
+
+    def __init__(self, host, custom_title):
+        try:
+            scale = ctypes.windll.user32.GetDpiForSystem() / 96
+        except Exception:
+            scale = 1.0
+        self.scale = scale
+        self.host = host
+        self.title_h = int(36 * scale) if custom_title else 0
+        self.bar_h = int(34 * scale)
+        self.pad = int(10 * scale)
+        self.font = pygame.font.SysFont("segoeui", int(14 * scale))
+        self.small = pygame.font.SysFont("segoeui", int(12 * scale))
+        self.bold = pygame.font.SysFont("segoeui", int(14 * scale), bold=True)
+        self.big = pygame.font.SysFont("segoeui", int(22 * scale))
+        self.title_buttons = []  # (rect, action), rebuilt whenever drawn
+        self.buttons = []
+        self.hover = None
+        self.stats = ""
+        self.status = "good"  # good, weak or lost: the colour of the status dot
+        self.lost = ""        # what is being done about a lost connection
+        self.tip = None       # the dot's hover text, when not about a connection
+        self.toast = None
+        self.toast_until = 0.0
+        self.help = False
+        self.cache = {}
+
+    def text(self, font, string, color):
+        key = (id(font), string, color)
+        if key not in self.cache:
+            if len(self.cache) > 300:
+                self.cache.clear()
+            self.cache[key] = font.render(string, True, color)
+        return self.cache[key]
+
+    def say(self, message, seconds=2.0):
+        self.toast, self.toast_until = message, time.time() + seconds
+
+    def button_at(self, pos):
+        for rect, action in self.title_buttons + self.buttons:
+            if rect.collidepoint(pos):
+                return action
+        return None
+
+    def icon(self, name, size, color):
+        """A small symbol, drawn four times too big and scaled down so its
+        edges come out smooth at any display scale."""
+        key = ("icon", name, size, color)
+        if key in self.cache:
+            return self.cache[key]
+        n = size * 4
+        big = pygame.Surface((n, n), pygame.SRCALPHA)
+        stroke = max(round(n * 0.085), 2)
+
+        def line(*points):
+            pts = [(x * n, y * n) for x, y in points]
+            pygame.draw.lines(big, color, False, pts, stroke)
+            for p in pts:  # round ends and corners
+                pygame.draw.circle(big, color, p, stroke / 2)
+
+        def box(x, y, w, h, fill=False, r=0.08):
+            pygame.draw.rect(big, color, (x * n, y * n, w * n, h * n),
+                             0 if fill else stroke, border_radius=round(r * n))
+
+        if name == "dot":
+            pygame.draw.circle(big, color, (n / 2, n / 2), n / 2 - 1)
+        elif name == "light":  # a window button: a disc with a slightly darker rim
+            rim = tuple(int(c * 0.82) for c in color)
+            pygame.draw.circle(big, rim, (n / 2, n / 2), n / 2 - 1)
+            pygame.draw.circle(big, color, (n / 2, n / 2), n / 2 - 1 - n * 0.045)
+        elif name == "close":
+            line((0.33, 0.33), (0.67, 0.67))
+            line((0.33, 0.67), (0.67, 0.33))
+        elif name == "min":
+            line((0.28, 0.5), (0.72, 0.5))
+        elif name == "zoom":  # the two corner arrows of the green button
+            pygame.draw.polygon(big, color, [(0.29 * n, 0.29 * n), (0.6 * n, 0.29 * n), (0.29 * n, 0.6 * n)])
+            pygame.draw.polygon(big, color, [(0.71 * n, 0.71 * n), (0.4 * n, 0.71 * n), (0.71 * n, 0.4 * n)])
+        elif name == "full":  # four corners pulling outwards
+            for sx, sy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                fx = (lambda v: 1 - v) if sx else (lambda v: v)
+                fy = (lambda v: 1 - v) if sy else (lambda v: v)
+                line((fx(0.16), fy(0.4)), (fx(0.16), fy(0.16)), (fx(0.4), fy(0.16)))
+        elif name == "mission":  # one wide window over three small ones
+            box(0.12, 0.14, 0.76, 0.36)
+            for i in range(3):
+                box(0.12 + i * 0.275, 0.64, 0.21, 0.2, fill=True, r=0.04)
+        elif name == "left":
+            line((0.6, 0.22), (0.34, 0.5), (0.6, 0.78))
+        elif name == "right":
+            line((0.4, 0.22), (0.66, 0.5), (0.4, 0.78))
+        elif name == "keys":  # a keyboard
+            box(0.06, 0.24, 0.88, 0.52, r=0.1)
+            for i in range(4):
+                pygame.draw.circle(big, color, ((0.26 + i * 0.16) * n, 0.42 * n), stroke * 0.6)
+            line((0.32, 0.6), (0.68, 0.6))
+        elif name in ("bar", "bar_off"):  # a window with its bottom strip
+            box(0.12, 0.18, 0.76, 0.64)
+            if name == "bar":
+                box(0.12, 0.6, 0.76, 0.22, fill=True)
+            else:
+                line((0.14, 0.62), (0.86, 0.62))
+        elif name == "help":
+            pygame.draw.circle(big, color, (n / 2, n / 2), n * 0.4, stroke)
+            mark = pygame.font.SysFont("segoeui", int(n * 0.56), bold=True).render("?", True, color)
+            big.blit(mark, mark.get_rect(center=(n / 2, n * 0.5)))
+        elif name == "sliders":  # settings: two sliders
+            line((0.14, 0.34), (0.86, 0.34))
+            line((0.14, 0.66), (0.86, 0.66))
+            pygame.draw.circle(big, color, (0.62 * n, 0.34 * n), stroke * 1.5)
+            pygame.draw.circle(big, color, (0.36 * n, 0.66 * n), stroke * 1.5)
+        elif name == "power":
+            line(*[(0.5 + 0.33 * math.cos(math.radians(a)), 0.54 - 0.33 * math.sin(math.radians(a)))
+                   for a in range(125, 416, 10)])
+            line((0.5, 0.14), (0.5, 0.48))
+        elif name == "refresh":
+            line(*[(0.5 + 0.32 * math.cos(math.radians(a)), 0.5 - 0.32 * math.sin(math.radians(a)))
+                   for a in range(60, 331, 10)])
+            pygame.draw.polygon(big, color, [(0.56 * n, 0.08 * n), (0.84 * n, 0.2 * n), (0.6 * n, 0.4 * n)])
+        elif name == "screen":  # connect: a display on its stand
+            box(0.1, 0.16, 0.8, 0.52)
+            line((0.5, 0.68), (0.5, 0.84))
+            line((0.32, 0.84), (0.68, 0.84))
+        elif name == "back":
+            line((0.56, 0.24), (0.3, 0.5), (0.56, 0.76))
+            line((0.3, 0.5), (0.8, 0.5))
+        elif name == "check":
+            line((0.2, 0.52), (0.42, 0.74), (0.8, 0.28))
+        elif name == "stats":  # a little activity trace
+            line((0.1, 0.56), (0.3, 0.56), (0.42, 0.26), (0.58, 0.78), (0.7, 0.5), (0.9, 0.5))
+        small = pygame.transform.smoothscale(big, (size, size))
+        self.cache[key] = small
+        return small
+
+    def disc(self, screen, center, radius, color):
+        dot = self.icon("dot", radius * 2 + 1, color)
+        screen.blit(dot, dot.get_rect(center=center))
+
+    def draw_title(self, screen, focused, bar_shown, tools=("help", "bar", "status"), off=()):
+        """A macOS-style title bar: window buttons, centred name, tools.
+        Window buttons named in off are shown greyed and do nothing."""
+        w, h = screen.get_width(), self.title_h
+        s = self.scale
+        pygame.draw.rect(screen, TITLE_BG if focused else TITLE_BG_IDLE, (0, 0, w, h))
+        pygame.draw.line(screen, (22, 22, 24), (0, h - 1), (w, h - 1))
+        self.title_buttons = []
+        mid = h // 2
+        # Window buttons, sized and spaced as on a Mac.
+        size = int(12 * s) | 1
+        x = int(13 * s) + size // 2
+        lit = self.hover in LIGHTS
+        for action, mark in (("close", "close"), ("min", "min"), ("full", "zoom")):
+            live = action not in off
+            color = LIGHTS[action] if live and (focused or lit) else LIGHT_IDLE
+            light = self.icon("light", size, color)
+            where = light.get_rect(center=(x, mid))
+            screen.blit(light, where)
+            if not live:
+                x += int(20 * s)
+                continue
+            if lit:  # like macOS, the symbols appear when the pointer is over them
+                ink = tuple(int(c * 0.38) for c in LIGHTS[action])
+                screen.blit(self.icon(mark, size, ink), where)
+            self.title_buttons.append((where.inflate(int(6 * s), int(6 * s)), action))
+            x += int(20 * s)
+        left_end = x
+        # Tools on the right: shortcut list, bottom-bar switch, connection.
+        side = h - int(10 * s)
+        glyph = int(16 * s)
+        x = w - int(8 * s)
+        for action in tools:
+            rect = pygame.Rect(x - side, (h - side) // 2, side, side)
+            hot = self.hover == action
+            if hot and action != "status":
+                pygame.draw.rect(screen, (64, 64, 68), rect, border_radius=int(6 * s))
+            if action == "status":
+                self.disc(screen, rect.center, max(int(4 * s), 3), STATUS[self.status])
+            else:
+                name = ("bar" if bar_shown else "bar_off") if action == "bar" else action
+                picture = self.icon(name, glyph, BAR_FG if hot else BAR_MUTED)
+                screen.blit(picture, picture.get_rect(center=rect.center))
+            self.title_buttons.append((rect, action))
+            x = rect.x - int(2 * s)
+        name = self.text(self.bold, "MacBridge", BAR_FG if focused else BAR_MUTED)
+        if (w - name.get_width()) // 2 > left_end and (w + name.get_width()) // 2 < x:
+            screen.blit(name, name.get_rect(center=(w // 2, mid)))
+        if self.hover == "status":  # say what the dot means, and which Mac
+            words = {"good": "Connected to", "weak": "Weak connection to",
+                     "lost": "Not connected to"}[self.status]
+            tip = self.text(self.small, self.tip or f"{words} {self.host}", BAR_FG)
+            box = tip.get_rect().inflate(int(16 * s), int(10 * s))
+            box.topright = (w - int(8 * s), h + int(6 * s))
+            pygame.draw.rect(screen, (30, 30, 33), box, border_radius=int(6 * s))
+            pygame.draw.rect(screen, (70, 70, 76), box, 1, border_radius=int(6 * s))
+            screen.blit(tip, tip.get_rect(center=box.center))
+
+    def draw_bar(self, screen, grab):
+        w, h = screen.get_size()
+        s = self.scale
+        top = h - self.bar_h
+        pygame.draw.rect(screen, BAR_BG, (0, top, w, self.bar_h))
+        pygame.draw.line(screen, BAR_LINE, (0, top), (w, top))
+        mid = top + self.bar_h // 2
+        glyph = int(16 * s)
+        gap = int(6 * s)
+        inner = int(7 * s)
+        # Buttons, laid out from the right edge: (icon, label, action).
+        self.buttons = []
+        x = w - self.pad
+        specs = [("full", "Full screen", "full"),
+                 ("keys", "Keys: Mac" if grab else "Keys: PC", "grab"),
+                 ("right", "", "space_right"), ("left", "", "space_left"),
+                 ("mission", "Mission Control", "mission")]
+        if not self.title_h:
+            specs.insert(0, ("help", "", "help"))
+        for picture, label, action in specs:
+            hot = self.hover == action
+            words = self.text(self.font, label, BAR_FG) if label else None
+            bw = glyph + 2 * inner + (words.get_width() + inner if words else 0)
+            rect = pygame.Rect(x - bw, top + gap, bw, self.bar_h - 2 * gap)
+            if rect.x < self.pad:
+                break  # window too narrow for the rest
+            pygame.draw.rect(screen, BTN_HOVER if hot else BTN_BG, rect, border_radius=int(6 * s))
+            image = self.icon(picture, glyph, BAR_FG if hot else BAR_MUTED)
+            screen.blit(image, image.get_rect(midleft=(rect.x + inner, mid)))
+            if words:
+                screen.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + inner, mid)))
+            self.buttons.append((rect, action))
+            # The two desktop arrows sit together as one pair.
+            x = rect.x - (max(int(2 * s), 1) if action == "space_right" else gap)
+        # Status on the left, as much as fits before the buttons.
+        left = self.pad
+        parts = [(self.font, self.stats, BAR_MUTED)]
+        if self.title_h:
+            if self.stats and left + glyph < x - self.pad:
+                image = self.icon("stats", glyph, BAR_MUTED)
+                screen.blit(image, image.get_rect(midleft=(left, mid)))
+                left += glyph + inner
+        else:  # no title bar: connection and address go here
+            radius = int(4 * s)
+            self.disc(screen, (left + radius, mid), radius, STATUS[self.status])
+            left += 2 * radius + self.pad
+            parts = [(self.bold, self.host, BAR_FG), (self.font, self.stats, BAR_MUTED)]
+        for font, string, color in parts:
+            surface = self.text(font, string, color)
+            if left + surface.get_width() > x - self.pad:
+                break
+            screen.blit(surface, surface.get_rect(midleft=(left, mid)))
+            left += surface.get_width() + self.pad * 2
+
+    def draw_toast(self, screen, area):
+        if not self.toast:
+            return
+        surface = self.text(self.font, self.toast, BAR_FG)
+        box = surface.get_rect().inflate(self.pad * 3, self.pad * 2)
+        box.midtop = (area.centerx, area.y + self.pad * 2)
+        panel = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(panel, (20, 22, 27, 225), panel.get_rect(),
+                         border_radius=box.h // 2)
+        screen.blit(panel, box)
+        screen.blit(surface, surface.get_rect(center=box.center))
+
+    def draw_lost(self, screen, area):
+        """Dim the last picture and say the connection is gone."""
+        title = self.text(self.big, "Connection lost", BAR_FG)
+        detail = self.text(self.font, self.lost, BAR_FG)
+        hint = self.text(self.font, "Right Ctrl + Q or the red button closes MacBridge", BAR_MUTED)
+        pad, gap = self.pad * 3, self.pad
+        radius = max(int(6 * self.scale), 4)
+        width = max(title.get_width() + 3 * radius + gap, detail.get_width(), hint.get_width())
+        box = pygame.Rect(0, 0, width + 2 * pad, title.get_height() + detail.get_height()
+                          + hint.get_height() + 3 * gap + 2 * pad)
+        box.center = (area.w // 2, area.h // 2)
+        dim = pygame.Surface(area.size, pygame.SRCALPHA)
+        dim.fill((0, 0, 0, 150))
+        pygame.draw.rect(dim, (30, 30, 33, 245), box, border_radius=int(12 * self.scale))
+        y = box.y + pad
+        self.disc(dim, (box.x + pad + radius, y + title.get_height() // 2 + 1), radius, STATUS["lost"])
+        dim.blit(title, (box.x + pad + 2 * radius + gap, y))
+        y += title.get_height() + gap
+        dim.blit(detail, (box.x + pad, y))
+        y += detail.get_height() + 2 * gap
+        dim.blit(hint, (box.x + pad, y))
+        screen.blit(dim, area.topleft)
+
+    def draw_splash(self, screen, area, message):
+        surface = self.text(self.big, message, BAR_MUTED)
+        screen.blit(surface, surface.get_rect(center=area.center))
+
+    def draw_help(self, screen, area):
+        rows = [(self.text(self.bold, keys, BAR_FG), self.text(self.font, what, BAR_MUTED))
+                for keys, what in HELP]
+        title = self.text(self.big, "MacBridge shortcuts", BAR_FG)
+        foot = self.text(self.font, "Tap Right Ctrl to close", BAR_MUTED)
+        line = self.font.get_linesize() + int(8 * self.scale)
+        col = max(k.get_width() for k, _ in rows) + self.pad * 3
+        width = max(col + max(v.get_width() for _, v in rows), title.get_width())
+        pad = self.pad * 3
+        box = pygame.Rect(0, 0, width + 2 * pad,
+                          title.get_height() + line * (len(rows) + 2) + 2 * pad)
+        box.center = (area.w // 2, area.h // 2)
+        dim = pygame.Surface(area.size, pygame.SRCALPHA)
+        dim.fill((0, 0, 0, 120))
+        pygame.draw.rect(dim, (30, 30, 33, 245), box, border_radius=int(12 * self.scale))
+        y = box.y + pad
+        dim.blit(title, (box.x + pad, y))
+        y += title.get_height() + line // 2
+        for keys, what in rows:
+            dim.blit(keys, (box.x + pad, y))
+            dim.blit(what, (box.x + pad + col, y))
+            y += line
+        dim.blit(foot, (box.x + pad, y + line // 3))
+        screen.blit(dim, area.topleft)
+
+
+def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect=None):
     try:  # crisp pixels on scaled Windows displays
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
         pass
+    try:  # one taskbar button, shared with the launcher and its shortcut
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MacBridge.App")
+    except Exception:
+        pass
     pygame.init()
-    windowed = (1440, 900)
+    hook = None
+    if sys.platform == "win32" and os.environ.get("SDL_VIDEODRIVER") != "dummy":
+        try:
+            hook = TitleBarHook()
+        except Exception:
+            hook = None  # keep the ordinary Windows title bar
+    chrome = Chrome(host, hook is not None)
+    try:
+        pygame.display.set_icon(pygame.image.load(str(Path(__file__).with_name("macbridge.png"))))
+    except (pygame.error, OSError):
+        pass
+    try:
+        settings = json.loads(VIEW_CFG.read_text())
+    except (OSError, ValueError):
+        settings = {}
+    show_bar = bool(settings.get("bar", True))
+    # Start at a MacBook's shape on the monitor the pointer is on (where the
+    # window opens); it is fitted exactly once the first picture shows what
+    # shape the Mac's screen really is.
+    desk = work_area()
+    start_w = min(int(desk.h * 0.78 * 1.54), int(desk.w * 0.9))
+    windowed = (start_w, int(start_w / 1.54) + chrome.title_h + (chrome.bar_h if show_bar else 0))
     screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
-    pygame.display.set_caption(TITLE)
+    pygame.display.set_caption(f"MacBridge – {host}")
+    if hook:
+        hook.height = chrome.title_h
+        hook.grip = max(int(6 * chrome.scale), 4)
+        hook.attach()
+        hook.resize(*windowed, center=True)  # the inner size changed with the frame
+        screen = pygame.display.get_surface()
     pygame.key.set_repeat(400, 35)  # the Mac does not auto-repeat injected keys
     grab = True
     set_grab(grab)
@@ -238,7 +778,16 @@ def run(sock, quit_after=None, clipboard=True, video=True):
 
     send_lock = threading.Lock()  # the heartbeat thread writes too
 
+    lost = False     # the connection dropped; the window stays and retries
+    auto = True      # retry by itself (not after being bumped off twice)
+    rejoined = 0.0   # when the last reconnect worked
+    fresh = []       # a new connection, handed over by the retry thread
+    weak_until = 0.0
+    last_quality = None
+
     def send(obj):
+        if lost:
+            return
         try:
             with send_lock:
                 send_json(sock, obj)
@@ -246,43 +795,238 @@ def run(sock, quit_after=None, clipboard=True, video=True):
             rx.dead = True
             wake()
 
+    def retry():
+        while running and lost and not fresh:
+            try:
+                fresh.append(reconnect())
+            except PermissionError:
+                fresh.append(None)  # the pairing code is no longer accepted
+            except OSError:
+                time.sleep(2)
+                continue
+            wake()
+
     def heartbeat():
         # From its own thread, so it keeps going while Windows blocks the main
         # loop (for example while the window is being dragged). The agent
         # drops a viewer it has not heard from for 15 seconds.
-        while not rx.dead:
+        while running:
             time.sleep(2)
-            send({"t": "hb"})
-
-    threading.Thread(target=heartbeat, daemon=True).start()
+            if not rx.dead:
+                send({"t": "hb"})
 
     decoder = VideoDecoder() if (video and av is not None) else None
 
-    def send_view():
-        send({"t": "view", "w": screen.get_width(), "h": screen.get_height(),
-              "regions": 1, "video": int(decoder is not None), "hb": 1})
-
-    send_view()
-
     image = scaled = None
-    rect = screen.get_rect()
     fullscreen = False
-    host_down = False
+    fitted = False
+    host_down = host_tap = False
     held = set()
+    pressed = set()  # mouse buttons whose press went to the Mac
+    armed = None     # our own button the left mouse button went down on
     frames = 0
     started = time.time()
     clipboard = clipboard and hasattr(pygame.scrap, "get_text")
     clip_last = None
     next_clip = 0.0
+    shown = 0          # pictures drawn since the last stats line
+    stats_at = started
+    stats_bytes = 0
+    running = True
+
+    def edges():
+        """Heights of our title bar and bottom bar right now."""
+        if fullscreen:
+            return 0, 0
+        return chrome.title_h, (chrome.bar_h if show_bar else 0)
+
+    def area_rect():
+        """The part of the window the Mac's picture may use."""
+        w, h = screen.get_size()
+        top, bottom = edges()
+        return pygame.Rect(0, top, w, max(h - top - bottom, 1))
+
+    rect = area_rect()
+    threading.Thread(target=heartbeat, daemon=True).start()
+
+    def send_view():
+        area = area_rect()
+        send({"t": "view", "w": area.w, "h": area.h,
+              "regions": 1, "video": int(decoder is not None), "hb": 1})
+
+    send_view()
 
     def norm(pos):
         return ((pos[0] - rect.x) / max(rect.w - 1, 1),
                 (pos[1] - rect.y) / max(rect.h - 1, 1))
 
-    running = True
-    while running and not rx.dead:
+    def in_chrome(pos):
+        top, bottom = edges()
+        return pos[1] < top or pos[1] >= screen.get_height() - bottom
+
+    def set_window(size, flags):
+        nonlocal screen, scaled
+        if hook:
+            hook.enabled = not flags & pygame.FULLSCREEN
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # "resized by the OS": we fix it below
+            screen = pygame.display.set_mode(size, flags)
+        if hook:
+            hook.attach()
+            if hook.enabled:
+                hook.resize(*size)
+                screen = pygame.display.get_surface()
+        set_grab(grab)
+        send_view()
+        scaled = None
+
+    def toggle_fullscreen():
+        nonlocal fullscreen, windowed, screen, scaled
+        fullscreen = not fullscreen
+        # Whatever was held when the window changes would never be let go.
+        send({"t": "relall"})
+        held.clear()
+        pressed.clear()
+        try:
+            # Borderless full screen on the same window: no display-mode switch
+            # and no new window, either of which can leave mouse buttons stuck.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                window = pygame.Window.from_display_module()
+            if hook:
+                hook.enabled = not fullscreen
+            if fullscreen:
+                windowed = screen.get_size()
+                window.set_fullscreen(True)
+            else:
+                window.set_windowed()
+            pygame.event.pump()
+            if hook and not fullscreen:
+                hook.resize(*windowed)
+            screen = pygame.display.get_surface()
+            set_grab(grab)
+            send_view()
+            scaled = None
+        except Exception:
+            if fullscreen:
+                windowed = screen.get_size()
+                set_window((0, 0), pygame.FULLSCREEN)
+            else:
+                set_window(windowed, pygame.RESIZABLE)
+        if fullscreen:
+            chrome.say("Full screen  \u00b7  Right Ctrl + F to leave  \u00b7  tap Right Ctrl for help", 3.5)
+
+    def toggle_grab():
+        nonlocal grab
+        grab = not grab
+        set_grab(grab)
+        chrome.say("Windows key and Alt+Tab now go to the Mac" if grab
+                   else "Windows key and Alt+Tab now stay on this PC")
+
+    def toggle_bar():
+        nonlocal show_bar, scaled, screen
+        show_bar = not show_bar
+        chrome.buttons = []
+        try:
+            VIEW_CFG.parent.mkdir(exist_ok=True)
+            VIEW_CFG.write_text(json.dumps({"bar": show_bar}))
+        except OSError:
+            pass
+        if not show_bar:
+            chrome.say("Bottom bar hidden · Right Ctrl + B brings it back")
+        if hook and not fullscreen and not hook.u.IsZoomed(pygame.display.get_wm_info().get("window")):
+            # Grow or shrink the window by the bar, so the picture keeps its size.
+            w, h = screen.get_size()
+            hook.resize(w, h + (chrome.bar_h if show_bar else -chrome.bar_h))
+            screen = pygame.display.get_surface()
+        send_view()
+        scaled = None
+
+    def do(action):
+        nonlocal running
+        if action == "full":
+            toggle_fullscreen()
+        elif action == "grab":
+            toggle_grab()
+        elif action == "bar":
+            toggle_bar()
+        elif action == "help":
+            chrome.help = not chrome.help
+        elif action == "close":
+            running = False
+        elif action == "min":
+            pygame.display.iconify()
+        elif action == "status":
+            pass  # the dot only shows a tip when pointed at
+        elif action:
+            send({"t": "act", "a": action})
+
+    def compose():
+        nonlocal rect, scaled
+        area = area_rect()
+        top, bottom = edges()
+        screen.fill(BG)
+        if image is not None:
+            rect = fit_rect(image.get_size(), area.size).move(area.topleft)
+            if scaled is None:
+                scaled = (image if rect.size == image.get_size()
+                          else pygame.transform.smoothscale(image, rect.size))
+            screen.blit(scaled, rect)
+        else:
+            rect = area
+            if not lost:
+                chrome.draw_splash(screen, area, "Waiting for the Mac's picture…")
+        if lost:
+            chrome.draw_lost(screen, area)
+        if bottom:
+            chrome.draw_bar(screen, grab)
+        chrome.draw_toast(screen, area)
+        if chrome.help:
+            chrome.draw_help(screen, area)
+        if top:
+            chrome.draw_title(screen, pygame.key.get_focused(), show_bar)
+            if hook:
+                hook.buttons = [r for r, _ in chrome.title_buttons]
+        pygame.display.flip()
+
+    compose()
+    while running:
         motion = None
         dirty = False
+        if rx.dead and not lost:
+            if reconnect is None:
+                break
+            # Keep the window, show what happened and try to get back. If the
+            # last reconnect lasted only seconds, something else (a second
+            # viewer) keeps taking the Mac, so wait to be asked.
+            auto = time.time() - rejoined > 10
+            lost = True
+            try:
+                sock.close()
+            except OSError:
+                pass
+            held.clear()
+            pressed.clear()
+            chrome.status, chrome.stats = "lost", "Not connected"
+            chrome.lost = "Trying to reconnect…" if auto else "Click here or press Enter to reconnect"
+            if auto:
+                threading.Thread(target=retry, daemon=True).start()
+            dirty = True
+        if lost and fresh:
+            new = fresh.pop()
+            if new is None:
+                auto = False
+                chrome.lost = "The Mac no longer accepts this pairing code"
+            else:
+                sock = new
+                rx = Receiver(sock)
+                rx.start()
+                decoder = VideoDecoder() if (video and av is not None) else None
+                lost, rejoined, last_quality = False, time.time(), None
+                chrome.status, chrome.stats = "good", ""
+                send_view()
+                chrome.say("Reconnected")
+            dirty = True
         # Sleep until input or a frame arrives (the receiver posts WAKE), so
         # neither waits for the next tick; the timeout keeps the clipboard and
         # disconnect checks running.
@@ -290,23 +1034,57 @@ def run(sock, quit_after=None, clipboard=True, video=True):
         for e in [first] + pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
+            elif lost and not auto and chrome.lost.startswith("Click") and (
+                    (e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and not in_chrome(e.pos))
+                    or (e.type == pygame.KEYDOWN and e.key in (pygame.K_RETURN, pygame.K_KP_ENTER))):
+                auto, chrome.lost, dirty = True, "Trying to reconnect…", True
+                threading.Thread(target=retry, daemon=True).start()
             elif e.type == pygame.VIDEORESIZE or e.type == pygame.WINDOWSIZECHANGED:
                 send_view()
                 scaled, dirty = None, True
             elif e.type == pygame.WINDOWFOCUSLOST:
                 send({"t": "relall"})
                 held.clear()
+                pressed.clear()
+                armed = None
                 host_down = False
+                dirty = True
+            elif e.type == pygame.WINDOWFOCUSGAINED:
+                dirty = True
+            elif e.type == pygame.WINDOWLEAVE:
+                if chrome.hover:
+                    chrome.hover, dirty = None, True
             elif e.type == pygame.MOUSEMOTION:
-                motion = e.pos
+                outside = in_chrome(e.pos) and not pressed
+                over = chrome.button_at(e.pos) if outside else None
+                if over != chrome.hover:
+                    chrome.hover, dirty = over, True
+                if not outside:
+                    motion = e.pos
             elif e.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
                 # 1-3 are left, middle, right; 6 and 7 are the side buttons
                 # (back and forward). 4 and 5 are old-style wheel events.
                 if e.button in (1, 2, 3, 6, 7):
+                    down = e.type == pygame.MOUSEBUTTONDOWN
+                    if down and in_chrome(e.pos) and not pressed:
+                        if e.button == 1:  # a click on our own bars stays here
+                            armed = chrome.button_at(e.pos)
+                        continue
+                    if not down and e.button not in pressed:
+                        # Its press went to one of our bars. Act on release, so
+                        # no button is down while the window changes.
+                        if e.button == 1 and armed:
+                            if chrome.button_at(e.pos) == armed:
+                                do(armed)
+                            armed, dirty = None, True
+                        continue
+                    if down:
+                        pressed.add(e.button)
+                    else:
+                        pressed.discard(e.button)
                     motion = None
                     x, y = norm(e.pos)
-                    send({"t": "b", "b": e.button, "x": x, "y": y,
-                          "d": int(e.type == pygame.MOUSEBUTTONDOWN)})
+                    send({"t": "b", "b": e.button, "x": x, "y": y, "d": int(down)})
             elif e.type == pygame.MOUSEWHEEL:
                 # precise_* carry the fractions of high-resolution wheels and
                 # touchpads; x is a tilt wheel or sideways swipe.
@@ -319,25 +1097,25 @@ def run(sock, quit_after=None, clipboard=True, video=True):
             elif e.type in (pygame.KEYDOWN, pygame.KEYUP):
                 down = e.type == pygame.KEYDOWN
                 if e.key == HOST_KEY:
+                    if down and not host_down:
+                        host_tap = True
+                    elif not down and host_tap:  # pressed and let go by itself
+                        chrome.help = not chrome.help
+                        dirty = True
                     host_down = down
                 elif host_down:
+                    host_tap = False
                     if down and e.key == pygame.K_q:
                         running = False
                     elif down and e.key == pygame.K_g:
-                        grab = not grab
-                        set_grab(grab)
+                        toggle_grab()
+                    elif down and e.key == pygame.K_b:
+                        toggle_bar()
                     elif down and e.key in GESTURES:
                         send({"t": "act", "a": GESTURES[e.key]})
                     elif down and e.key == pygame.K_f:
-                        fullscreen = not fullscreen
-                        if fullscreen:
-                            windowed = screen.get_size()
-                            screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-                        else:
-                            screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
-                        set_grab(grab)
-                        send_view()
-                        scaled, dirty = None, True
+                        toggle_fullscreen()
+                    dirty = True
                 else:
                     name = key_name(e.key)
                     if name is None:
@@ -349,6 +1127,14 @@ def run(sock, quit_after=None, clipboard=True, video=True):
                     else:
                         held.discard(name)
                     send({"t": "k", "k": name, "d": int(down)})
+        if pressed:
+            # Safety net: if Windows swallowed a button's release (a window
+            # change, a focus switch), let go of it on the Mac too.
+            state = pygame.mouse.get_pressed(3)
+            for number in [b for b in pressed if b <= 3 and not state[b - 1]]:
+                pressed.discard(number)
+                x, y = norm(pygame.mouse.get_pos())
+                send({"t": "b", "b": number, "x": x, "y": y, "d": 0})
         if motion is not None:
             x, y = norm(motion)
             send({"t": "m", "x": x, "y": y})
@@ -364,25 +1150,29 @@ def run(sock, quit_after=None, clipboard=True, video=True):
                 image = draw(image, kind, data)
                 scaled, dirty = None, True
                 frames += 1
+                shown += 1
             except pygame.error:
                 pass
         if decoder is not None:
             picture = decoder.surface()
             if picture is not None:
                 image, scaled, dirty = picture, None, True
+                shown += 1
             if decoder.broken:
                 decoder.broken = False
                 send({"t": "key"})
         if n:
             send({"t": "a", "n": n})
 
+        now = time.time()
         if clipboard:
             incoming = rx.take_clip()
-            now = time.time()
             if isinstance(incoming, str) and incoming and len(incoming) <= CLIP_MAX:
                 try:  # the Mac copied something: put it on the PC clipboard
                     pygame.scrap.put_text(incoming)
                     clip_last = incoming
+                    chrome.say("Copied from the Mac", 1.2)
+                    dirty = True
                 except pygame.error:
                     pass
             elif now >= next_clip and pygame.key.get_focused():
@@ -395,19 +1185,66 @@ def run(sock, quit_after=None, clipboard=True, video=True):
                     clip_last = text
                     send({"t": "clip", "text": text})
 
-        if dirty and image is not None:
-            rect = fit_rect(image.get_size(), screen.get_size())
-            if scaled is None:
-                scaled = (image if rect.size == image.get_size()
-                          else pygame.transform.smoothscale(image, rect.size))
-            screen.fill((0, 0, 0))
-            screen.blit(scaled, rect)
-            pygame.display.flip()
+        # Fit the window to the Mac's screen shape once, so there are no bars.
+        if image is not None and not fitted:
+            fitted = True
+            if not fullscreen:
+                iw, ih = image.get_size()
+                area = area_rect()
+                chrome_h = sum(edges())
+                desk = work_area(pygame.display.get_wm_info().get("window"))
+                h = min(area.h, int(desk.h * 0.94) - chrome_h)
+                w = int(h * iw / ih)
+                if w > desk.w * 0.96:
+                    w = int(desk.w * 0.96)
+                    h = int(w * ih / iw)
+                if abs(w - area.w) > 2 or abs(h - area.h) > 2:
+                    if hook:
+                        hook.resize(w, h + chrome_h, center=True)
+                        screen = pygame.display.get_surface()
+                        send_view()
+                        scaled = None
+                    else:
+                        set_window((w, h + chrome_h), pygame.RESIZABLE)
+                    dirty = True
+
+        if now - stats_at >= 1.0 and lost:
+            shown, stats_at, stats_bytes = 0, now, rx.bytes
+        elif now - stats_at >= 1.0:
+            mbit = (rx.bytes - stats_bytes) * 8 / 1e6 / (now - stats_at)
+            line = (f"{shown / (now - stats_at):.0f} fps · {mbit:.1f} Mbit/s"
+                    if shown else "still")
+            line += f" · {rx.codec}" if rx.codec else ""
+            quality = link_quality(sock)
+            if quality:
+                # Weak: slow round trips, or data had to be sent again.
+                if quality[0] > 80 or (last_quality and (
+                        quality[2] > last_quality[2] or quality[1] - last_quality[1] > 4000)):
+                    weak_until = now + 4
+                last_quality = quality
+                line += f" · {quality[0]:.0f} ms"
+            status = "weak" if now < weak_until else "good"
+            if status != chrome.status:
+                chrome.status, dirty = status, True
+            if line != chrome.stats:
+                chrome.stats, dirty = line, True
+            shown, stats_at, stats_bytes = 0, now, rx.bytes
+        if chrome.toast and now > chrome.toast_until:
+            chrome.toast, dirty = None, True
+
+        if dirty:
+            compose()
 
         if quit_after and time.time() - started > quit_after:
             running = False
 
     send({"t": "relall"})
+    running = False
+    for extra in fresh + [sock]:
+        try:
+            extra.close()
+        except (OSError, AttributeError):
+            pass
     pygame.quit()
     return frames
 
@@ -441,7 +1278,8 @@ def main():
 
     if args.video and av is None:
         print("Video decoding is not installed (pip install av numpy); using JPEG.")
-    frames = run(sock, args.quit_after, args.clipboard, args.video)
+    frames = run(sock, args.quit_after, args.clipboard, args.video, host,
+                 None if args.quit_after else lambda: connect(host, args.port, code))
     sock.close()
     if args.quit_after:
         print(f"frames shown: {frames}")
