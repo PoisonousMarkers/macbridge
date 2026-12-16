@@ -255,7 +255,8 @@ HELP = [
 
 
 def link_quality(sock):
-    """(round trip in ms, bytes resent, stalls) for this connection, from
+    """(round trip in ms, bytes resent, stalls, bytes waiting to be
+    acknowledged, bytes acknowledged so far) for this connection, from
     Windows' own TCP statistics; None where those are not available."""
     try:
         c = ctypes
@@ -277,7 +278,8 @@ def link_quality(sock):
             c.c_size_t(sock.fileno()), 0xD8000027, c.byref(version), 4,
             c.byref(info), c.sizeof(info), c.byref(got), None, None)
         if not failed:
-            return info.RttUs / 1000, info.BytesRetrans, info.TimeoutEpisodes
+            return (info.RttUs / 1000, info.BytesRetrans, info.TimeoutEpisodes, info.BytesInFlight,
+                    info.BytesOut - info.BytesRetrans - info.BytesInFlight)
     except Exception:
         pass
     return None
@@ -807,7 +809,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     send_lock = threading.Lock()  # the heartbeat thread writes too
 
     lost = False     # the connection dropped; the window stays and retries
-    auto = True      # retry by itself (not after being bumped off twice)
+    auto = True      # retry by itself (not after being bumped off repeatedly)
+    bumps = 0        # reconnects in a row that lasted only seconds
+    unanswered = 0.0  # since when the Mac has not acknowledged what we sent
     rejoined = 0.0   # when the last reconnect worked
     fresh = []       # a new connection, handed over by the retry thread
     weak_until = 0.0
@@ -829,7 +833,9 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 fresh.append(reconnect())
             except PermissionError:
                 fresh.append(None)  # the pairing code is no longer accepted
-            except OSError:
+            except Exception:
+                # Not there yet (asleep, restarting, off the network): keep
+                # trying for as long as the window is open.
                 time.sleep(2)
                 continue
             wake()
@@ -885,8 +891,17 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     send_view()
 
     def norm(pos):
-        return ((pos[0] - rect.x) / max(rect.w - 1, 1),
-                (pos[1] - rect.y) / max(rect.h - 1, 1))
+        x = (pos[0] - rect.x) / max(rect.w - 1, 1)
+        y = (pos[1] - rect.y) / max(rect.h - 1, 1)
+        # The Mac's hot corners need the pointer in the exact corner, which is
+        # nearly impossible to hit in a window, so the last few pixels of each
+        # corner count as the corner itself.
+        reach = max(int(6 * chrome.scale), 4)
+        near_x = pos[0] - rect.x <= reach or rect.right - 1 - pos[0] <= reach
+        near_y = pos[1] - rect.y <= reach or rect.bottom - 1 - pos[1] <= reach
+        if near_x and near_y:
+            x, y = float(x > 0.5), float(y > 0.5)
+        return x, y
 
     def in_chrome(pos):
         top, bottom = edges()
@@ -1027,11 +1042,14 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if rx.dead and not lost:
             if reconnect is None:
                 break
-            # Keep the window, show what happened and try to get back. If the
-            # last reconnect lasted only seconds, something else (a second
-            # viewer) keeps taking the Mac, so wait to be asked.
-            auto = time.time() - rejoined > 10
+            # Keep the window, show what happened and try to get back, for as
+            # long as it takes (a restart, a network change). Only if several
+            # reconnects in a row lasted just seconds is something else (a
+            # second viewer) taking the Mac each time; then wait to be asked.
+            bumps = bumps + 1 if time.time() - rejoined < 10 else 0
+            auto = bumps < 3
             lost = True
+            unanswered = 0.0
             try:
                 sock.close()
             except OSError:
@@ -1247,6 +1265,18 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                     if shown else "still")
             line += f" · {rx.codec}" if rx.codec else ""
             quality = link_quality(sock)
+            if quality and len(quality) > 4:
+                # A link that died without a word (cable pulled, Wi-Fi gone,
+                # the Mac shut down) never reports an error; what gives it
+                # away is that data is waiting and none of it gets
+                # acknowledged. The heartbeat guarantees there is always data.
+                stuck = quality[3] > 0 and last_quality is not None \
+                    and len(last_quality) > 4 and quality[4] <= last_quality[4]
+                unanswered = (unanswered or now) if stuck else 0.0
+                if unanswered and now - unanswered >= 6:
+                    rx.dead = True
+                elif unanswered and now - unanswered >= 2:
+                    weak_until = now + 2
             if quality:
                 # Weak: slow round trips, or data had to be sent again.
                 if quality[0] > 80 or (last_quality and (

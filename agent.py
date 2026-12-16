@@ -402,6 +402,7 @@ class MacPointer:
                 Q.kCGEventRightMouseDragged, Q.kCGMouseButtonRight),
         }
         self.held = []          # buttons down, oldest first
+        self.mods = {}          # modifier keys the viewer holds: name -> flag
         self.pos = (0.0, 0.0)
         self.clicks = 1
         self.last_down = (None, -1e9, (0.0, 0.0))  # button, time, position
@@ -411,10 +412,29 @@ class MacPointer:
         except Exception:
             self.double = 0.5
 
-    @staticmethod
-    def flags():
-        """Modifier keys down right now, including ones the agent pressed."""
-        return Quartz.CGEventSourceFlagsState(Quartz.kCGEventSourceStateCombinedSessionState)
+    def flags(self):
+        """Modifier keys the viewer is holding down right now.
+
+        Kept by the agent itself (see hold) instead of asking macOS: after a
+        shortcut is injected with Control set (Mission Control, switching
+        desktops), macOS can go on reporting Control as down, and every click
+        that copied it became a Control-click, which is a right-click."""
+        flags = 0
+        for mask in self.mods.values():
+            flags |= mask
+        return flags
+
+    def hold(self, name, down):
+        """Note a modifier key going down or up; name is the viewer's key name."""
+        mask = {"cmd": Quartz.kCGEventFlagMaskCommand, "ctrl": Quartz.kCGEventFlagMaskControl,
+                "alt": Quartz.kCGEventFlagMaskAlternate, "alt_r": Quartz.kCGEventFlagMaskAlternate,
+                "shift": Quartz.kCGEventFlagMaskShift, "shift_r": Quartz.kCGEventFlagMaskShift}.get(name)
+        if mask is None:
+            return
+        if down:
+            self.mods[name] = mask
+        else:
+            self.mods.pop(name, None)
 
     def _post(self, kind, button):
         event = Quartz.CGEventCreateMouseEvent(None, kind, self.pos, button)
@@ -462,13 +482,21 @@ class MacPointer:
         Quartz.CGEventSetFlags(event, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
-    @staticmethod
-    def tap(keycode, flags=0):
-        """Press and release a key with exactly these modifiers."""
+    def tap(self, keycode, flags=0):
+        """Press and release a key with exactly these modifiers, then put the
+        modifiers back to what the viewer is really holding."""
         for down in (True, False):
             event = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
             Quartz.CGEventSetFlags(event, flags)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+        # The shortcut's modifiers were never pressed as keys, so tell macOS
+        # they are up; otherwise it may keep treating Control or Command as held.
+        held = self.flags()
+        for mask, key in ((Quartz.kCGEventFlagMaskControl, 59), (Quartz.kCGEventFlagMaskCommand, 55)):
+            if flags & mask and not held & mask:
+                event = Quartz.CGEventCreateKeyboardEvent(None, key, False)
+                Quartz.CGEventSetFlags(event, held)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
 # Things a trackpad or Magic Mouse does that a PC mouse cannot: (key code,
@@ -593,6 +621,8 @@ class Injector:
             key = self._key(m.get("k"))
             if key is None:
                 return
+            if self.ptr:
+                self.ptr.hold(m.get("k"), bool(m.get("d")))
             if m.get("d"):
                 self.kb.press(key)
                 self.keys.add(key)
@@ -620,6 +650,8 @@ class Injector:
                 pass
         self.keys.clear()
         self.buttons.clear()
+        if self.ptr:
+            self.ptr.mods.clear()
 
 
 class Session:
