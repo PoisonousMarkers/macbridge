@@ -1224,6 +1224,13 @@ class Session:
                     proc.wait(2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            if ended and self.alive and self.sounding:
+                # macOS can refuse capture that includes sound even though the
+                # screen alone is allowed. Keep the video and go without sound.
+                print("  video with sound did not start; carrying on without sound")
+                self.args.audio = False
+                self.tell(self.info())
+                continue
             if ended:  # the helper stopped by itself
                 if self.alive:
                     print("  video stopped; using JPEG for this viewer")
