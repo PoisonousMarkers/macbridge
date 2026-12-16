@@ -36,7 +36,31 @@ are not shared. Start either side with `--no-clipboard` to turn it off.
 
 ## Agent options
 
-`--fps 30`, `--quality 80`, `--monitor 1`, `--view-only`, `--port 47800`.
+`--fps 60`, `--quality 80`, `--monitor 1`, `--view-only`, `--port 47800`.
+
+`--stats` prints the achieved frame rate, the time spent in each stage
+(capture, diff, resize, encode, send), the data rate, and how much of the time
+the agent was waiting for the viewer, once a second while a viewer is connected.
+
+## Speed
+
+The agent sends the whole screen once, then only the part that changed, so
+typing and pointer movement cost very little. Both sides need this version for
+that; an older viewer or agent still works and falls back to whole frames.
+When nothing on screen changes and no input arrives for two seconds, the agent
+checks the screen 20 times a second instead of 60 until something happens.
+
+Full-screen video or fast scrolling still sends whole JPEG frames, which is a
+lot of data for Wi-Fi. If that stutters, lower `--quality` (60 is still
+readable) or make the viewer window smaller.
+
+To check the Mac side and time it without the PC, run in Terminal on the Mac:
+
+    .venv/bin/python bench.py
+
+It reports whether Screen Recording and Accessibility are granted, tests
+capture, input and the clipboard (the pointer moves a few pixels and Shift is
+tapped), and times each stage. Results are saved to `bench-results.txt`.
 
 ## Security
 

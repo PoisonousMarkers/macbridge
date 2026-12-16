@@ -13,6 +13,7 @@ import os
 import secrets
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -22,8 +23,8 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, PORT, auth_mac, recv_msg,
-                      send_json)
+from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, PORT, auth_mac,
+                      recv_msg, send_json)
 
 CONFIG = Path.home() / ".macbridge" / "client.json"
 HOST_KEY = pygame.K_RCTRL
@@ -82,13 +83,17 @@ def connect(host, port, code):
 
 
 class Receiver(threading.Thread):
-    """Keeps only the newest frame; the main loop acks everything received."""
+    """Queues frames for the main loop, which draws and acks them.
+
+    A whole-screen frame (F) replaces everything queued before it; changed
+    regions (R) build on the frame before them, so none may be dropped.
+    """
 
     def __init__(self, sock):
         super().__init__(daemon=True)
         self.sock = sock
         self.lock = threading.Lock()
-        self.frame = None
+        self.frames = []
         self.unacked = 0
         self.clip = None
         self.dead = False
@@ -97,26 +102,53 @@ class Receiver(threading.Thread):
         try:
             while True:
                 kind, payload = recv_msg(self.sock)
-                if kind == MSG_FRAME:
+                if kind == MSG_FRAME or kind == MSG_REGION:
                     with self.lock:
-                        self.frame = payload
+                        if kind == MSG_FRAME:
+                            self.frames.clear()
+                        self.frames.append((kind, payload))
                         self.unacked += 1
+                    wake()
                 elif isinstance(payload, dict) and payload.get("t") == "clip":
                     with self.lock:
                         self.clip = payload.get("text")
         except (OSError, ValueError):
             self.dead = True
+            wake()
 
     def take(self):
         with self.lock:
-            frame, n = self.frame, self.unacked
-            self.frame, self.unacked = None, 0
-        return frame, n
+            frames, n = self.frames, self.unacked
+            self.frames, self.unacked = [], 0
+        return frames, n
 
     def take_clip(self):
         with self.lock:
             clip, self.clip = self.clip, None
         return clip
+
+
+WAKE = pygame.event.custom_type()
+
+
+def wake():
+    """Wake the main loop from the receiver thread as soon as a frame is in."""
+    try:
+        pygame.event.post(pygame.event.Event(WAKE))
+    except pygame.error:
+        pass  # queue full or pygame shut down; the loop wakes by itself soon
+
+
+def draw(image, kind, data):
+    """Apply one frame message. Returns the picture to show (None if unusable)."""
+    if kind == MSG_FRAME:
+        return pygame.image.load(io.BytesIO(data), "frame.jpg").convert()
+    if image is None or len(data) < 4:
+        return image
+    x, y = struct.unpack(">HH", data[:4])
+    patch = pygame.image.load(io.BytesIO(data[4:]), "frame.jpg")
+    image.blit(patch, (x, y))
+    return image
 
 
 def set_grab(on):
@@ -162,7 +194,11 @@ def run(sock, quit_after=None, clipboard=True):
         except OSError:
             rx.dead = True
 
-    send({"t": "view", "w": screen.get_width(), "h": screen.get_height()})
+    def send_view():
+        send({"t": "view", "w": screen.get_width(), "h": screen.get_height(),
+              "regions": 1})
+
+    send_view()
 
     image = scaled = None
     rect = screen.get_rect()
@@ -174,7 +210,6 @@ def run(sock, quit_after=None, clipboard=True):
     clipboard = clipboard and hasattr(pygame.scrap, "get_text")
     clip_last = None
     next_clip = 0.0
-    clock = pygame.time.Clock()
 
     def norm(pos):
         return ((pos[0] - rect.x) / max(rect.w - 1, 1),
@@ -184,11 +219,15 @@ def run(sock, quit_after=None, clipboard=True):
     while running and not rx.dead:
         motion = None
         dirty = False
-        for e in pygame.event.get():
+        # Sleep until input or a frame arrives (the receiver posts WAKE), so
+        # neither waits for the next tick; the timeout keeps the clipboard and
+        # disconnect checks running.
+        first = pygame.event.wait(50)
+        for e in [first] + pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
             elif e.type == pygame.VIDEORESIZE or e.type == pygame.WINDOWSIZECHANGED:
-                send({"t": "view", "w": screen.get_width(), "h": screen.get_height()})
+                send_view()
                 scaled, dirty = None, True
             elif e.type == pygame.WINDOWFOCUSLOST:
                 send({"t": "relall"})
@@ -222,8 +261,7 @@ def run(sock, quit_after=None, clipboard=True):
                         else:
                             screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
                         set_grab(grab)
-                        send({"t": "view", "w": screen.get_width(),
-                              "h": screen.get_height()})
+                        send_view()
                         scaled, dirty = None, True
                 else:
                     name = key_name(e.key)
@@ -240,10 +278,10 @@ def run(sock, quit_after=None, clipboard=True):
             x, y = norm(motion)
             send({"t": "m", "x": x, "y": y})
 
-        data, n = rx.take()
-        if data is not None:
+        queued, n = rx.take()
+        for kind, data in queued:
             try:
-                image = pygame.image.load(io.BytesIO(data), "frame.jpg").convert()
+                image = draw(image, kind, data)
                 scaled, dirty = None, True
                 frames += 1
             except pygame.error:
@@ -281,7 +319,6 @@ def run(sock, quit_after=None, clipboard=True):
 
         if quit_after and time.time() - started > quit_after:
             running = False
-        clock.tick(120)
 
     send({"t": "relall"})
     pygame.quit()

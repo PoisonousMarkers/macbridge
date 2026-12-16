@@ -1,7 +1,11 @@
 """Wire format shared by the Mac agent and the PC viewer.
 
 Every message is: 1 type byte, 4-byte big-endian length, payload.
-  J = JSON control/input message, F = one JPEG frame.
+  J = JSON control/input message.
+  F = one JPEG of the whole screen.
+  R = a changed part of the screen: x and y of its top-left corner in the last
+      F frame (two big-endian uint16), then a JPEG to draw there. Sent only to
+      viewers that put "regions": 1 in their "view" message.
 """
 import hashlib
 import hmac
@@ -12,6 +16,7 @@ PORT = 47800
 VERSION = 1
 MSG_JSON = b"J"
 MSG_FRAME = b"F"
+MSG_REGION = b"R"
 MAX_LEN = 64 * 1024 * 1024
 CLIP_MAX = 1_000_000  # longest clipboard text that is synced
 
