@@ -226,17 +226,31 @@ def run(sock, quit_after=None, clipboard=True, video=True):
     rx = Receiver(sock)
     rx.start()
 
+    send_lock = threading.Lock()  # the heartbeat thread writes too
+
     def send(obj):
         try:
-            send_json(sock, obj)
+            with send_lock:
+                send_json(sock, obj)
         except OSError:
             rx.dead = True
+            wake()
+
+    def heartbeat():
+        # From its own thread, so it keeps going while Windows blocks the main
+        # loop (for example while the window is being dragged). The agent
+        # drops a viewer it has not heard from for 15 seconds.
+        while not rx.dead:
+            time.sleep(2)
+            send({"t": "hb"})
+
+    threading.Thread(target=heartbeat, daemon=True).start()
 
     decoder = VideoDecoder() if (video and av is not None) else None
 
     def send_view():
         send({"t": "view", "w": screen.get_width(), "h": screen.get_height(),
-              "regions": 1, "video": int(decoder is not None)})
+              "regions": 1, "video": int(decoder is not None), "hb": 1})
 
     send_view()
 

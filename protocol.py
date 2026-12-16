@@ -10,6 +10,10 @@ Every message is: 1 type byte, 4-byte big-endian length, payload.
       then the Annex-B data. Sent instead of F/R to viewers that put
       "video": 1 in their "view" message, when the agent can encode video.
       The viewer may send {"t": "key"} to ask for a fresh key frame.
+
+A viewer that puts "hb": 1 in its "view" message sends {"t": "hb"} every two
+seconds; the agent drops it after 15 seconds of silence. A newly paired viewer
+replaces the one being served.
 """
 import hashlib
 import hmac

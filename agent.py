@@ -365,6 +365,10 @@ class Session:
         self.regions = False  # viewer understands changed-region frames
         self.video = False    # viewer can decode H.264
         self.viewed = threading.Event()  # the viewer said how big its window is
+        self.done = threading.Event()    # run() has finished and cleaned up
+        self.heartbeat = False           # viewer promises a message every 2 s
+        self.heard = time.perf_counter() # last message from the viewer
+        self.why = None                  # reason the agent ended the session
         self.want_key = False
         self.helper_args = []  # extra helper options (tests)
         self.force = True
@@ -383,9 +387,12 @@ class Session:
         try:
             while self.alive:
                 kind, m = recv_msg(self.conn)
+                self.heard = time.perf_counter()
                 if kind != MSG_JSON or not isinstance(m, dict):
                     continue
                 t = m.get("t")
+                if t == "hb":
+                    continue
                 if t == "a":
                     with self.cond:
                         self.acked += int(m.get("n", 1))
@@ -394,6 +401,7 @@ class Session:
                     self.viewport = (max(int(m["w"]), 64), max(int(m["h"]), 64))
                     self.regions = bool(m.get("regions"))
                     self.video = bool(m.get("video"))
+                    self.heartbeat = bool(m.get("hb"))
                     self.force = True
                     self.viewed.set()
                     with self.cond:
@@ -419,6 +427,33 @@ class Session:
         self.alive = False
         with self.cond:
             self.cond.notify_all()
+
+    def kick(self, why):
+        """End the session from outside: unblocks reads and sends on the socket."""
+        if self.why is None:
+            self.why = why
+        self.stop()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    SILENT_AFTER = 15.0   # viewer with heartbeat: seconds without any message
+    STALLED_AFTER = 30.0  # older viewer: seconds without acknowledging frames
+
+    def watchdog(self):
+        """Drop a viewer that has gone away without closing the connection
+        (PC asleep, viewer frozen, network gone), so it cannot hold the agent."""
+        acked, since = self.acked, time.perf_counter()
+        while self.alive:
+            time.sleep(1.0)
+            now = time.perf_counter()
+            if self.acked != acked or self.sent == self.acked:
+                acked, since = self.acked, now
+            if self.heartbeat and now - self.heard > self.SILENT_AFTER:
+                self.kick(f"no word from the viewer for {self.SILENT_AFTER:.0f} seconds")
+            elif not self.heartbeat and now - since > self.STALLED_AFTER:
+                self.kick("viewer stopped acknowledging frames")
 
     def clip_in(self, text):
         if not self.args.clipboard or not isinstance(text, str):
@@ -689,6 +724,7 @@ class Session:
         threading.Thread(target=self.reader, daemon=True).start()
         if self.args.clipboard:
             threading.Thread(target=self.clip_watch, daemon=True).start()
+        threading.Thread(target=self.watchdog, daemon=True).start()
         self.viewed.wait(3)  # sizes and abilities arrive in the first message
         try:
             self.run_video()
@@ -700,6 +736,7 @@ class Session:
         finally:
             self.stop()
             self.inj.release_all()
+            self.done.set()
 
     def run_jpeg(self):
         threading.Thread(target=self.capture, daemon=True).start()
@@ -725,6 +762,22 @@ class Session:
                 self.sent += 1
 
 
+def keepalive(sock):
+    """Have TCP notice a viewer that vanished (about 10 seconds)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        idle = getattr(socket, "TCP_KEEPALIVE", None) or getattr(socket, "TCP_KEEPIDLE", None)
+        if idle is None and sys.platform == "darwin":
+            idle = 0x10  # TCP_KEEPALIVE, missing from older Pythons
+        if idle is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, idle, 5)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+
+
 def authenticate(conn, code, cert_der):
     nonce = secrets.token_hex(16)
     send_json(conn, {"t": "hello", "v": VERSION, "nonce": nonce})
@@ -733,7 +786,8 @@ def authenticate(conn, code, cert_der):
         return False
     expected = auth_mac(code, "c", nonce, cert_der)
     if not hmac.compare_digest(expected, str(m.get("mac", ""))):
-        time.sleep(1.0)  # slows down guessing; AUTH_LOCK makes it global
+        with AUTH_LOCK:  # one wrong guess a second in total, however many connect
+            time.sleep(1.0)
         send_json(conn, {"t": "denied"})
         return False
     send_json(conn, {"t": "ok", "mac": auth_mac(code, "s", str(m["nonce"]), cert_der)})
@@ -779,7 +833,7 @@ def main():
     except OSError as e:
         sys.exit(f"Cannot listen on port {args.port} ({e.strerror}). "
                  "Is another MacBridge agent already running?")
-    server.listen(4)
+    server.listen(16)
     server.settimeout(0.5)  # so Ctrl+C is noticed
 
     print("MacBridge agent running")
@@ -798,32 +852,69 @@ def main():
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, terminate)
+    slot = threading.Lock()
+    current = [None]                         # the session being served
+    handshakes = threading.Semaphore(8)      # unauthenticated connections at once
+
+    def serve(raw, addr):
+        """One connection, in its own thread: handshake, pairing, then the
+        session. A newly paired viewer takes over from the current one."""
+        try:
+            try:
+                raw.settimeout(10)
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                keepalive(raw)
+                conn = ctx.wrap_socket(raw, server_side=True)
+                ok = authenticate(conn, code, cert_der)
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                raw.close()
+                return
+            finally:
+                handshakes.release()
+            if not ok:
+                print(f"  rejected {addr[0]} (wrong pairing code)", flush=True)
+                conn.close()
+                return
+            conn.settimeout(None)
+            session = Session(conn, args)
+            with slot:
+                old, current[0] = current[0], session
+            if old is not None:
+                old.kick("another viewer connected")
+                old.done.wait(5)
+            print(f"  viewer connected from {addr[0]}", flush=True)
+            session.run()
+            with slot:
+                if current[0] is session:
+                    current[0] = None
+            try:
+                conn.close()
+            except OSError:
+                pass
+            why = f"{session.why}; " if session.why else ""
+            print(f"  viewer {addr[0]} disconnected ({why}{session.stats.summary()})",
+                  flush=True)
+        except Exception as e:  # never let one connection take the agent down
+            print(f"  connection from {addr[0]} failed: {e!r}", flush=True)
+
     try:
         while True:
             try:
                 raw, addr = server.accept()
             except socket.timeout:
                 continue
-            raw.settimeout(10)
-            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            try:
-                conn = ctx.wrap_socket(raw, server_side=True)
-                with AUTH_LOCK:
-                    ok = authenticate(conn, code, cert_der)
-            except (OSError, ValueError, KeyError, AttributeError):
-                raw.close()
+            except OSError:
+                time.sleep(0.2)
                 continue
-            if not ok:
-                print(f"  rejected {addr[0]} (wrong pairing code)")
-                conn.close()
+            if not handshakes.acquire(blocking=False):
+                raw.close()  # too many connections that have not paired yet
                 continue
-            print(f"  viewer connected from {addr[0]}")
-            conn.settimeout(None)
-            session = Session(conn, args)
-            session.run()
-            conn.close()
-            print(f"  viewer disconnected ({session.stats.summary()})", flush=True)
+            threading.Thread(target=serve, args=(raw, addr), daemon=True).start()
     except KeyboardInterrupt:
+        session = current[0]
+        if session is not None:  # let go of any keys and buttons held down
+            session.kick("agent stopped")
+            session.done.wait(3)
         print("\nstopped")
 
 
