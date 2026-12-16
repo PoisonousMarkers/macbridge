@@ -10,12 +10,66 @@ in a window on the PC, and your mouse and keyboard drive the real machine.
    `start-agent.command` (or run `./start-agent.command`).
 3. Allow Terminal under System Settings > Privacy & Security >
    **Screen Recording** and **Accessibility**, then start the agent again.
+   The agent prints whether each one is granted when it starts.
 4. Note the address and pairing code it prints.
+
+To have it run by itself instead, see "Running in the background" below.
 
 ## On the PC
 
 Double-click `MacBridge.bat`. The first time, enter the Mac's address and
 the pairing code; they are remembered in `%USERPROFILE%\.macbridge`.
+
+## Running in the background (start and restart from the PC)
+
+On the Mac, once, in Terminal (or over SSH while you are logged in at the Mac):
+
+    ./macbridge-service.command install
+
+This sets the agent up as a launchd LaunchAgent (`com.macbridge.agent`) in your
+login session: it starts when you log in, is restarted if it stops, and writes
+to `~/.macbridge/agent.log`. Add agent options after `install`, for example
+`install --stats`. Stop any agent running in Terminal first; only one can use
+the port.
+
+Started this way the agent is not covered by Terminal's permissions. macOS
+treats it as the program **Python** (Apple's Python that comes with Xcode,
+`com.apple.python3`), which needs its own permission, granted once at the Mac:
+
+1. After `install`, macOS may show prompts for Screen Recording and
+   Accessibility; choose **Open System Settings** on each.
+2. In System Settings > Privacy & Security > **Screen & System Audio
+   Recording**, switch on **Python**. Do the same under **Accessibility**.
+   If Python is not listed, press **+**, press Cmd+Shift+G and enter
+   `/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app`
+3. If macOS asks whether Python may access files in your Documents folder,
+   allow it (the checkout lives there).
+4. Run `./macbridge-service.command restart`, then `status`. The log should
+   show `Screen Recording: granted   Accessibility: granted`.
+
+Granting this covers anything run by that Python outside Terminal, not only
+MacBridge. Without Screen Recording the viewer shows only the wallpaper;
+without Accessibility it cannot click or type.
+
+Commands, usable over SSH:
+
+| Command | What it does |
+| --- | --- |
+| `./macbridge-service.command status` | running or not, and the last log lines |
+| `./macbridge-service.command restart` | restart now (also picks up new code after `git pull`) |
+| `./macbridge-service.command stop` / `start` | stop until the next login / start again |
+| `./macbridge-service.command log [lines]` | show the end of the log |
+| `./macbridge-service.command code` | show the pairing code |
+| `./macbridge-service.command uninstall` | remove the LaunchAgent |
+
+The pairing code is never written to the log; use `code` (or
+`agent.py --show-code`) to see it. You must be logged in at the Mac: the agent
+runs inside your desktop session and cannot start at the login window.
+
+From the PC, double-click `restart-agent.bat` to restart the agent over SSH
+(it asks for your Mac password; Remote Login must be on in System Settings >
+General > Sharing). `restart-agent.bat status` and the other commands work the
+same way. The Mac's user, address and folder are set at the top of that file.
 
 ## Keys
 

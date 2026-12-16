@@ -10,6 +10,7 @@ import json
 import math
 import os
 import secrets
+import signal
 import socket
 import ssl
 import struct
@@ -65,6 +66,36 @@ def ensure_cert():
             check=True, capture_output=True)
         os.chmod(key, 0o600)
     return cert, key
+
+
+def check_permissions():
+    """Report, and if missing request, the two macOS permissions the agent needs.
+
+    Requesting makes macOS show its prompt and list this program under Privacy &
+    Security, so the user only has to switch it on.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        import Quartz
+        screen = bool(Quartz.CGPreflightScreenCaptureAccess())
+        if not screen:
+            Quartz.CGRequestScreenCaptureAccess()
+    except Exception:
+        screen = None
+    try:
+        import ApplicationServices as AS
+        trusted = bool(AS.AXIsProcessTrusted())
+        if not trusted:
+            AS.AXIsProcessTrustedWithOptions({AS.kAXTrustedCheckOptionPrompt: True})
+    except Exception:
+        trusted = None
+    word = {True: "granted", False: "NOT granted", None: "unknown"}
+    print(f"  Screen Recording: {word[screen]}   Accessibility: {word[trusted]}")
+    if screen is False or trusted is False:
+        print("  Allow it under System Settings > Privacy & Security (Screen Recording")
+        print("  shows the picture, Accessibility lets the viewer type and click),")
+        print("  then restart the agent.")
 
 
 def lan_ip():
@@ -519,6 +550,8 @@ def main():
     ap.add_argument("--view-only", action="store_true", help="ignore viewer input")
     ap.add_argument("--stats", action="store_true",
                     help="print frame rate and per-stage timing every second")
+    ap.add_argument("--show-code", action="store_true",
+                    help="print the pairing code and exit")
     ap.add_argument("--no-clipboard", dest="clipboard", action="store_false",
                     help="do not share the clipboard")
     args = ap.parse_args()
@@ -527,6 +560,9 @@ def main():
 
     CONFIG_DIR.mkdir(exist_ok=True)
     code = load_code()
+    if args.show_code:
+        print(f"{code[:5]}-{code[5:]}")
+        return
     cert, key = ensure_cert()
     cert_der = ssl.PEM_cert_to_DER_cert(cert.read_text())
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -534,18 +570,27 @@ def main():
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("0.0.0.0", args.port))
+    try:
+        server.bind(("0.0.0.0", args.port))
+    except OSError as e:
+        sys.exit(f"Cannot listen on port {args.port} ({e.strerror}). "
+                 "Is another MacBridge agent already running?")
     server.listen(4)
     server.settimeout(0.5)  # so Ctrl+C is noticed
 
     print("MacBridge agent running")
     print(f"  Address:      {lan_ip()}  (or {socket.gethostname()})  port {args.port}")
-    print(f"  Pairing code: {code[:5]}-{code[5:]}")
-    if sys.platform == "darwin":
-        print("  First run: allow this terminal under System Settings > Privacy &")
-        print("  Security > Screen Recording AND Accessibility, then restart the agent.")
+    if sys.stdout.isatty():
+        print(f"  Pairing code: {code[:5]}-{code[5:]}")
+    else:  # output is going to a log file: keep the code out of it
+        print("  Pairing code: not logged; run agent.py --show-code to see it")
+    check_permissions()
     print("  Ctrl+C to stop.")
 
+    def terminate(*_):  # launchd stops the agent with SIGTERM
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
     try:
         while True:
             try:
