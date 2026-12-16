@@ -15,7 +15,6 @@ import platform
 import socket
 import ssl
 import subprocess
-import sys
 import threading
 import time
 import types
@@ -89,12 +88,10 @@ def viewer(sock, viewport, regions, counts, video=False):
 
 def legacy_run(conn, args, viewport, stats, state):
     """The original single-threaded loop, with every grab treated as changed."""
-    import mss
     clock = time.perf_counter
     interval = 1.0 / args.fps
     with (getattr(agent.mss, "MSS", None) or agent.mss.mss)() as sct:
         mon = sct.monitors[args.monitor]
-        prev = None
         while state["alive"]:
             stats.tick()
             if state["sent"] - state["acked"] >= 2:
@@ -103,8 +100,6 @@ def legacy_run(conn, args, viewport, stats, state):
             start = clock()
             shot = sct.grab(mon)
             raw = shot.bgra
-            changed = raw != prev  # the original compared; here it always sends
-            prev = raw
             stats.add("capture", clock() - start)
             stats.grabbed()
             t0 = clock()

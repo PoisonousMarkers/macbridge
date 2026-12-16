@@ -10,7 +10,7 @@ Runs without a console window (start it with pythonw).
 """
 import ctypes
 import json
-import os
+import math
 import queue
 import socket
 import ssl
@@ -24,7 +24,7 @@ from pathlib import Path
 import pygame
 
 import client as ui  # the viewer's title bar, icons and fonts
-from protocol import MSG_JSON, PORT, recv_msg
+from protocol import MSG_JSON, PORT, discover, recv_msg
 
 HERE = Path(__file__).resolve().parent
 CONFIG_DIR = Path.home() / ".macbridge"
@@ -150,7 +150,13 @@ class App:
         self.viewer = None
         self.working = False       # an SSH action is running
         self.auto_open = True      # open the viewer as soon as the agent answers
-        self.page = "main"         # or "settings"
+        self.page = "main"         # or "settings", or "setup" (first run)
+        self.step = "find"         # setup: "find" the Mac, then its "code"
+        self.found = []            # setup: Macs that answered on the network
+        self.looking = False
+        self.chosen = None         # setup: {"name", "host"} being paired with
+        self.note = ""             # setup: what went wrong, shown in red
+        self.boxes = []
         self.fields = []           # settings: [label, key, secret, text]
         self.focus = 0
         self.running = True
@@ -167,7 +173,8 @@ class App:
         s = self.s = self.chrome.scale
         self.width = int(500 * s)
         self.heights = {"main": self.chrome.title_h + int(214 * s),
-                        "settings": self.chrome.title_h + int(388 * s)}
+                        "settings": self.chrome.title_h + int(388 * s),
+                        "setup": self.chrome.title_h + int(400 * s)}
         try:
             pygame.display.set_icon(pygame.image.load(str(HERE / "macbridge.png")))
         except (pygame.error, OSError):
@@ -191,14 +198,16 @@ class App:
             self.check()
         else:
             self.show("error", "Not set up yet",
-                      "Enter the Mac's address and the pairing code its agent shows.")
-            self.settings()
+                      "Choose Settings to enter the Mac's address and pairing code.")
+            self.setup()
 
     # ---------- window ----------
     def after(self, ms, function):
         self.timers.append((time.time() + ms / 1000, function))
 
     def show(self, state, title, detail, button=None):
+        if (state, title) != (self.state, self.title) and self.page == "main":
+            self.chrome.restart("page", 0.35)  # new status: a short fade
         self.state, self.title, self.detail, self.button = state, title, detail, button
         self.chrome.status = {"up": "good", "down": "lost", "error": "lost"}.get(state, "weak")
         words = {"up": "Ready:", "down": "Can't reach", "checking": "Checking",
@@ -207,13 +216,20 @@ class App:
         self.dirty = True
 
     def set_page(self, page):
+        """Switch page: draw() glides the window to the page's height and
+        fades the new content in."""
         self.page = page
-        if self.hook:
-            self.hook.resize(self.width, self.heights[page])
-        else:
-            pygame.display.set_mode((self.width, self.heights[page]))
-        self.screen = pygame.display.get_surface()
+        self.chrome.restart("page")
         self.dirty = True
+
+    def fit_height(self):
+        height = round(self.chrome.glide("height", self.heights[self.page], 16.0))
+        if height != self.screen.get_height():
+            if self.hook:
+                self.hook.resize(self.width, height)
+            else:
+                pygame.display.set_mode((self.width, height))
+            self.screen = pygame.display.get_surface()
 
     def wrap(self, text, font, width):
         lines, line = [], ""
@@ -229,38 +245,52 @@ class App:
     def push_button(self, x, y, label, action, icon, primary=False, right=False):
         """Draw one button and remember where it is; returns its rectangle."""
         c, s = self.chrome, self.s
-        hot = c.hover == action
         dim = primary and self.working
         glyph, inner = int(16 * s), int(12 * s)
         words = c.text(c.font, label, (255, 255, 255) if primary else ui.BAR_FG)
         rect = pygame.Rect(x, y, glyph + words.get_width() + 3 * inner - int(4 * s), int(36 * s))
         if right:
             rect.right = x
-        if primary:
-            fill = (42, 53, 80) if dim else (58, 120, 230) if hot else ACCENT
+        if dim:
+            fill = (42, 53, 80)
+        elif primary:
+            fill = c.warm(action, ACCENT, (58, 120, 230))
         else:
-            fill = ui.BTN_HOVER if hot else (50, 50, 54)
+            fill = c.warm(action, (50, 50, 54), ui.BTN_HOVER)
         pygame.draw.rect(self.screen, fill, rect, border_radius=int(8 * s))
-        image = c.icon(icon, glyph, (255, 255, 255) if primary else ui.BAR_FG)
-        self.screen.blit(image, image.get_rect(midleft=(rect.x + inner, rect.centery)))
+        if dim:  # working: the icon becomes a spinner
+            c.spinner(self.screen, (rect.x + inner + glyph // 2, rect.centery), glyph // 2,
+                      (255, 255, 255))
+        else:
+            image = c.icon(icon, glyph, (255, 255, 255) if primary else ui.BAR_FG)
+            self.screen.blit(image, image.get_rect(midleft=(rect.x + inner, rect.centery)))
         self.screen.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + int(8 * s), rect.centery)))
         if not dim:
             c.buttons.append((rect, action))
         return rect
 
     def draw(self):
-        c, s, screen = self.chrome, self.s, self.screen
+        c, s = self.chrome, self.s
+        c.busy = False
+        self.fit_height()
+        screen = self.screen
         w, h = screen.get_size()
         screen.fill(BODY)
         c.buttons = []
+        waiting = self.state == "checking" or self.working
+        c.pulse = waiting
         pad = int(28 * s)
         top = c.title_h
         if self.page == "main":
             size = int(14 * s) | 1
             y = top + int(30 * s)
-            dot = c.icon("dot", size, COLORS.get(self.state, MUTED))
             title = c.text(c.big, self.title, ui.BAR_FG)
-            screen.blit(dot, dot.get_rect(midleft=(pad, y + title.get_height() // 2 + 1)))
+            if waiting:
+                c.spinner(screen, (pad + size // 2, y + title.get_height() // 2 + 1),
+                          size // 2 + int(2 * s), ui.BAR_FG)
+            else:
+                dot = c.icon("dot", size, COLORS.get(self.state, MUTED))
+                screen.blit(dot, dot.get_rect(midleft=(pad, y + title.get_height() // 2 + 1)))
             screen.blit(title, (pad + size + int(12 * s), y))
             y += title.get_height() + int(12 * s)
             for line in self.wrap(self.detail, c.font, w - 2 * pad)[:4]:
@@ -273,31 +303,24 @@ class App:
                 x = self.push_button(x, y, self.button, "main", icon, primary=True).right + int(8 * s)
             x = self.push_button(x, y, "Check again", "check", "refresh").right + int(8 * s)
             self.push_button(x, y, "Settings", "sliders", "sliders")
-        else:
+        elif self.page == "settings":
             y = top + int(22 * s)
             self.boxes = []
-            for i, (label, key, secret, text) in enumerate(self.fields):
-                screen.blit(c.text(c.small, label, MUTED), (pad, y))
-                y += int(20 * s)
-                box = pygame.Rect(pad, y, w - 2 * pad, int(34 * s))
-                focused = i == self.focus
-                pygame.draw.rect(screen, (44, 44, 48), box, border_radius=int(7 * s))
-                pygame.draw.rect(screen, ACCENT if focused else (66, 66, 72), box,
-                                 max(int(1.5 * s), 1), border_radius=int(7 * s))
-                shown = "•" * len(text) if secret else text
-                words = c.font.render(shown, True, ui.BAR_FG)
-                room = box.w - int(22 * s)
-                cut = max(words.get_width() - room, 0)  # long text: keep the end in view
-                screen.blit(words, (box.x + int(11 * s), box.centery - words.get_height() // 2),
-                            (cut, 0, room, words.get_height()))
-                if focused and int(time.time() * 2) % 2 == 0:
-                    cx = box.x + int(11 * s) + min(words.get_width(), room) + 1
-                    pygame.draw.line(screen, ui.BAR_FG, (cx, box.y + int(8 * s)), (cx, box.bottom - int(8 * s)))
-                self.boxes.append(box)
-                y += box.h + int(12 * s)
+            for i in range(len(self.fields)):
+                y = self.draw_field(i, pad, y, w - 2 * pad) + int(12 * s)
             y = h - pad - int(36 * s)
             left = self.push_button(w - pad, y, "Save", "save", "check", primary=True, right=True).x
             self.push_button(left - int(8 * s), y, "Cancel", "cancel", "back", right=True)
+            self.push_button(pad, y, "Find my Mac", "setup", "screen")
+        else:
+            self.draw_setup(pad, top, w, h)
+        shown = c.glide("page", 1.0, 11.0, start=0.0)
+        if shown < 1:  # new content fades in, rising a little
+            area = pygame.Rect(0, top, w, h - top)
+            layer = screen.subsurface(area).copy()
+            screen.fill(BODY, area)
+            layer.set_alpha(int(255 * shown))
+            screen.blit(layer, (0, top + int((1 - shown) * 10 * s)))
         if c.title_h:
             tools = ("sliders", "status") if self.page == "main" else ("status",)
             c.draw_title(screen, pygame.key.get_focused(), False, tools=tools, off=("full",))
@@ -305,6 +328,87 @@ class App:
                 self.hook.buttons = [r for r, _ in c.title_buttons]
         pygame.display.flip()
         self.dirty = False
+
+    def draw_field(self, i, x, y, width):
+        """One labelled text box of self.fields; returns the y below it."""
+        c, s, screen = self.chrome, self.s, self.screen
+        label, key, secret, text = self.fields[i]
+        screen.blit(c.text(c.small, label, MUTED), (x, y))
+        y += int(20 * s)
+        box = pygame.Rect(x, y, width, int(34 * s))
+        focused = i == self.focus
+        pygame.draw.rect(screen, (44, 44, 48), box, border_radius=int(7 * s))
+        pygame.draw.rect(screen, ACCENT if focused else (66, 66, 72), box,
+                         max(int(1.5 * s), 1), border_radius=int(7 * s))
+        shown = "•" * len(text) if secret else text
+        words = c.font.render(shown, True, ui.BAR_FG)
+        room = box.w - int(22 * s)
+        cut = max(words.get_width() - room, 0)  # long text: keep the end in view
+        screen.blit(words, (box.x + int(11 * s), box.centery - words.get_height() // 2),
+                    (cut, 0, room, words.get_height()))
+        if focused and int(time.time() * 2) % 2 == 0:
+            cx = box.x + int(11 * s) + min(words.get_width(), room) + 1
+            pygame.draw.line(screen, ui.BAR_FG, (cx, box.y + int(8 * s)), (cx, box.bottom - int(8 * s)))
+        while len(self.boxes) <= i:
+            self.boxes.append(box)
+        self.boxes[i] = box
+        return box.bottom
+
+    def draw_setup(self, pad, top, w, h):
+        """First run: pick the Mac, then type its pairing code."""
+        c, s, screen = self.chrome, self.s, self.screen
+        self.boxes = []
+        y = top + int(26 * s)
+        step = "1 of 2" if self.step == "find" else "2 of 2"
+        screen.blit(c.text(c.small, f"Set up MacBridge  ·  step {step}", MUTED), (pad, y))
+        y += int(22 * s)
+        heading = "Find your Mac" if self.step == "find" else "Enter the pairing code"
+        title = c.text(c.big, heading, ui.BAR_FG)
+        screen.blit(title, (pad, y))
+        y += title.get_height() + int(10 * s)
+        if self.step == "find":
+            help_text = ("On the Mac, open the MacBridge folder and double-click "
+                         "install-mac.command. Macs on this network that are ready appear below.")
+        else:
+            help_text = (f"{self.chosen['name']} shows a 10-character code when its installer "
+                         "finishes. To see it again, run ./macbridge-service.command code on the Mac.")
+        for line in self.wrap(help_text, c.font, w - 2 * pad)[:3]:
+            screen.blit(c.text(c.font, line, MUTED), (pad, y))
+            y += c.font.get_linesize() + int(2 * s)
+        y += int(12 * s)
+        bottom = h - pad - int(36 * s)
+        if self.step == "find":
+            if self.found:
+                for i, mac in enumerate(self.found[:3]):
+                    row = pygame.Rect(pad, y, w - 2 * pad, int(40 * s))
+                    pygame.draw.rect(screen, c.warm(f"mac:{i}", (44, 44, 48), ui.BTN_HOVER), row,
+                                     border_radius=int(8 * s))
+                    icon = c.icon("screen", int(18 * s), ui.BAR_FG)
+                    screen.blit(icon, icon.get_rect(midleft=(row.x + int(12 * s), row.centery)))
+                    name = c.text(c.bold, mac["name"], ui.BAR_FG)
+                    screen.blit(name, name.get_rect(midleft=(row.x + int(42 * s), row.centery)))
+                    where = c.text(c.small, mac["addr"], MUTED)
+                    screen.blit(where, where.get_rect(midright=(row.right - int(12 * s), row.centery)))
+                    c.buttons.append((row, f"mac:{i}"))
+                    y = row.bottom + int(6 * s)
+            else:
+                radius = int(8 * s)
+                words = c.text(c.font, "Looking for Macs on this network", ui.BAR_FG)
+                c.spinner(screen, (pad + radius, y + int(10 * s) + words.get_height() // 2), radius)
+                screen.blit(words, (pad + 2 * radius + int(10 * s), y + int(10 * s)))
+            field_y = bottom - int(70 * s)
+            self.draw_field(0, pad, field_y, w - 2 * pad - int(96 * s))
+            self.push_button(w - pad, field_y + int(19 * s), "Next", "next", "right", right=True)
+        else:
+            shake = c.glide("shake", 0.0, 6.0)  # a refused code shakes its box, as macOS does
+            self.draw_field(0, pad + int(math.sin(time.time() * 38) * 9 * s * shake), y, w - 2 * pad)
+            if self.note:
+                for n, line in enumerate(self.wrap(self.note, c.small, w - 2 * pad)[:2]):
+                    screen.blit(c.text(c.small, line, COLORS["error"]),
+                                (pad, y + int(64 * s) + n * (c.small.get_linesize() + 1)))
+            label = "Connecting…" if self.working else "Connect"
+            left = self.push_button(w - pad, bottom, label, "pair", "check", primary=True, right=True).x
+            self.push_button(left - int(8 * s), bottom, "Back", "back", "back", right=True)
 
     def do(self, action):
         if action == "close":
@@ -321,6 +425,17 @@ class App:
             self.save()
         elif action == "cancel":
             self.set_page("main")
+        elif action and action.startswith("mac:"):
+            mac = self.found[int(action[4:])]
+            self.choose(mac["name"], mac["host"], mac["addr"])
+        elif action == "next":
+            typed = self.fields[0][3].strip()
+            if typed:
+                self.choose(typed, "", typed)
+        elif action in ("back", "setup"):
+            self.setup()
+        elif action == "pair":
+            self.pair()
 
     def handle(self, e):
         c = self.chrome
@@ -336,7 +451,7 @@ class App:
                 c.hover, self.dirty = over, True
         elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
             self.armed = c.button_at(e.pos)
-            if self.page == "settings":
+            if self.page != "main":
                 for i, box in enumerate(self.boxes):
                     if box.collidepoint(e.pos):
                         self.focus, self.dirty = i, True
@@ -345,10 +460,10 @@ class App:
             if armed and c.button_at(e.pos) == armed:
                 self.do(armed)
                 self.dirty = True
-        elif self.page == "settings" and e.type == pygame.TEXTINPUT:
+        elif self.page != "main" and self.fields and e.type == pygame.TEXTINPUT:
             self.fields[self.focus][3] += e.text
             self.dirty = True
-        elif self.page == "settings" and e.type == pygame.KEYDOWN:
+        elif self.page != "main" and self.fields and e.type == pygame.KEYDOWN:
             field = self.fields[self.focus]
             if e.key == pygame.K_BACKSPACE:
                 field[3] = "" if e.mod & pygame.KMOD_CTRL else field[3][:-1]
@@ -363,15 +478,20 @@ class App:
                 back = e.key == pygame.K_UP or (e.key == pygame.K_TAB and e.mod & pygame.KMOD_SHIFT)
                 self.focus = (self.focus + (-1 if back else 1)) % len(self.fields)
             elif e.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                self.save()
+                self.do("save" if self.page == "settings" else
+                        "next" if self.step == "find" else "pair")
             elif e.key == pygame.K_ESCAPE:
-                self.set_page("main")
+                if self.page == "settings":
+                    self.set_page("main")
+                elif self.step == "code":
+                    self.setup()
             self.dirty = True
 
     def mainloop(self):
         blink = 0
         while self.running:
-            for e in [pygame.event.wait(100)] + pygame.event.get():
+            moving = self.chrome.busy and not self.viewer  # animating: next frame soon
+            for e in [pygame.event.wait(15 if moving else 100)] + pygame.event.get():
                 self.handle(e)
             try:
                 while True:
@@ -384,9 +504,9 @@ class App:
             self.timers = [t for t in self.timers if t[0] > now]
             for _, function in due:
                 function()
-            if self.page == "settings" and int(now * 2) != blink:
+            if self.page != "main" and int(now * 2) != blink:
                 blink, self.dirty = int(now * 2), True  # the text cursor blinks
-            if self.dirty and not self.viewer:
+            if (self.dirty or self.chrome.busy) and not self.viewer:
                 self.draw()
         pygame.quit()
 
@@ -534,6 +654,84 @@ class App:
         last = text.strip().splitlines()[-1] if text.strip() else "No answer from the Mac."
         self.show("error", f"Couldn't {action} the agent", last[:240])
 
+    # ---------- first-run setup ----------
+    def setup(self):
+        """Step 1: show the Macs that answer on this network."""
+        self.step, self.note, self.chosen = "find", "", None
+        self.fields = [["Or type the Mac's address or name", "host", False, ""]]
+        self.focus = 0
+        self.set_page("setup")
+        self.look()
+
+    def look(self):
+        if self.page != "setup" or self.step != "find":
+            return
+        if not self.looking:
+            self.looking = True
+            threading.Thread(target=lambda: self.events.put(("found", discover())),
+                             daemon=True).start()
+        self.after(2500, self.look)
+
+    def on_found(self, macs):
+        self.looking = False
+        if macs != self.found:
+            if self.step == "find" and self.page == "setup":
+                self.chrome.restart("page", 0.5)
+            self.found, self.dirty = macs, True
+
+    def choose(self, name, host, addr):
+        """Step 2: ask for the pairing code of the Mac that was picked."""
+        self.chosen = {"name": name, "host": host, "addr": addr}
+        self.step, self.note = "code", ""
+        self.fields = [["Pairing code", "code", False, ""]]
+        self.focus = 0
+        self.chrome.restart("page")
+        self.dirty = True
+
+    def pair(self):
+        code = self.fields[0][3].replace("-", "").replace(" ", "").upper()
+        if self.working or not code:
+            return
+        self.working, self.note, self.dirty = True, "", True
+        chosen = dict(self.chosen)
+
+        def run():
+            # Prefer the Mac's name, which follows it when its address changes,
+            # but only if this PC resolves that name to the same machine.
+            host = chosen["addr"]
+            try:
+                if chosen["host"] and socket.gethostbyname(chosen["host"]) == chosen["addr"]:
+                    host = chosen["host"]
+            except OSError:
+                pass
+            try:
+                ui.connect(host, PORT, code).close()
+                self.events.put(("paired", ("ok", host, code)))
+            except PermissionError:
+                self.events.put(("paired", ("code", host, code)))
+            except Exception:
+                self.events.put(("paired", ("reach", host, code)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def on_paired(self, result):
+        outcome, host, code = result
+        self.working, self.dirty = False, True
+        if outcome != "ok":
+            self.chrome.restart("shake", 1.0)
+        if outcome == "code":
+            self.note = "That code was not accepted. Check it against the one shown on the Mac."
+        elif outcome == "reach":
+            self.note = (f"Could not reach {self.chosen['name']}. Check that MacBridge is "
+                         "running on the Mac and both are on the same network.")
+        else:
+            self.client = {"host": host, "code": code}
+            CONFIG_DIR.mkdir(exist_ok=True)
+            CLIENT_CFG.write_text(json.dumps(self.client))
+            self.chrome.host = host
+            self.set_page("main")
+            self.auto_open = True
+            self.check()
+
     # ---------- settings ----------
     def settings(self):
         self.fields = [["Mac address", "host", False, self.client.get("host", "")],
@@ -547,6 +745,7 @@ class App:
 
     def save(self):
         value = {key: text.strip() for _, key, _, text in self.fields}
+        value["code"] = value["code"].replace("-", "").replace(" ", "").upper()
         self.client = {"host": value["host"], "code": value["code"]}
         self.launch = {"user": value["user"], "folder": value["folder"] or DEFAULT_DIR}
         CONFIG_DIR.mkdir(exist_ok=True)
@@ -575,6 +774,7 @@ def service_from_console(action):
 
 
 def main():
+    ui.log_crashes("launcher")
     if "--install" in sys.argv:
         install_shortcuts()
         return

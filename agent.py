@@ -31,8 +31,8 @@ try:  # native mouse events on the Mac; pynput covers the rest
 except ImportError:
     Quartz = None
 
-from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
-                      VERSION, auth_mac, recv_msg, send_json, send_msg)
+from protocol import (APP_VERSION, CLIP_MAX, DISCOVER, MSG_FRAME, MSG_JSON, MSG_REGION,
+                      MSG_VIDEO, PORT, VERSION, auth_mac, recv_msg, send_json, send_msg)
 
 CONFIG_DIR = Path.home() / ".macbridge"
 BUTTONS = {1: Button.left, 2: Button.middle, 3: Button.right}
@@ -51,6 +51,35 @@ def clip_get():
 
 def clip_set(text):
     subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3, env=_UTF8)
+
+
+def answer_discovery(port):
+    """Let viewers on the same network find this Mac: answer the broadcast
+    question with this computer's name and address. Says nothing secret; the
+    pairing code is still needed to connect."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", port))
+    except OSError:
+        return  # discovery is a convenience; the address can still be typed
+    name = ""
+    if sys.platform == "darwin":
+        try:
+            name = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True,
+                                  timeout=3).stdout.decode("utf-8", "replace").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    host = socket.gethostname()
+    reply = json.dumps({"t": "macbridge", "name": name or host, "host": host,
+                        "port": port, "v": VERSION}).encode("utf-8")
+    while True:
+        try:
+            data, sender = sock.recvfrom(64)
+            if data.strip() == DISCOVER:
+                sock.sendto(reply, sender)
+        except OSError:
+            time.sleep(0.5)
 
 
 def load_code():
@@ -1099,6 +1128,7 @@ def authenticate(conn, code, cert_der):
 
 def main():
     ap = argparse.ArgumentParser(description="MacBridge agent (run on the Mac)")
+    ap.add_argument("--version", action="version", version=f"MacBridge {APP_VERSION}")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--fps", type=int, default=60, help="highest frame rate")
     ap.add_argument("--quality", type=int, default=80, help="JPEG quality 1-95")
@@ -1146,12 +1176,13 @@ def main():
     server.listen(16)
     server.settimeout(0.5)  # so Ctrl+C is noticed
 
-    print("MacBridge agent running")
+    print(f"MacBridge agent {APP_VERSION} running")
     print(f"  Address:      {lan_ip()}  (or {socket.gethostname()})  port {args.port}")
     if sys.stdout.isatty():
         print(f"  Pairing code: {code[:5]}-{code[5:]}")
     else:  # output is going to a log file: keep the code out of it
         print("  Pairing code: not logged; run agent.py --show-code to see it")
+    threading.Thread(target=answer_discovery, args=(args.port,), daemon=True).start()
     check_permissions()
     args.helper = capture_helper() if args.video else None
     print("  Video: " + ("H.264 for viewers that support it, otherwise JPEG"

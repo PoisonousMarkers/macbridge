@@ -13,32 +13,50 @@ machine that happens to be the actual Mac.
 It is made of a small Python agent on the Mac (`agent.py`) and a viewer on the
 PC (`client.py`, started by `launcher.pyw`).
 
+![The viewer window showing a Mac desktop, with the title bar and bottom bar](docs/viewer.png)
+
+| Setup finds your Mac | The launcher |
+| --- | --- |
+| ![First-run setup listing a Mac found on the network](docs/setup.png) | ![The launcher showing the Mac is ready](docs/launcher.png) |
+
 ## What you need
 
-- A Mac with Python 3.9 or newer and Xcode or its command line tools (for the
-  video helper; without them the agent falls back to JPEG)
-- A Windows 10 or 11 PC with Python 3 (the `py` launcher)
+- A Mac with Xcode or Apple's command line tools, which include Python 3.9
+  (the Mac installer offers to install them)
+- A Windows 10 or 11 PC with Python 3.9 or newer (the Windows installer offers
+  to install it)
 - Both on the same network, or joined by a VPN (see "Networks" below)
 
-## On the Mac (once)
+## Install
 
-1. Put this folder on the Mac, for example with `git clone`.
-2. In Terminal: `chmod +x start-agent.command`, then double-click
-   `start-agent.command` (or run `./start-agent.command`).
-3. Allow Terminal under System Settings > Privacy & Security >
-   **Screen Recording** and **Accessibility**, then start the agent again.
-   The agent prints whether each one is granted when it starts.
-4. Note the address and pairing code it prints.
+Get this folder onto both machines first (`git clone`, or GitHub's
+**Code > Download ZIP**).
 
-To have it run by itself instead, see "Running in the background" below.
+**1. On the Mac:** double-click `install-mac.command`. If macOS refuses to
+open it, right-click it and choose **Open**, or run `bash install-mac.command`
+in Terminal. It:
 
-## On the PC
+- installs what the agent needs and sets it to start whenever you log in,
+- opens the two settings pages where you switch on **Python** (Screen &
+  System Audio Recording, and Accessibility), and checks that both took,
+- finishes by showing this Mac's name and its **pairing code**.
 
-1. Put this folder on the PC and double-click `install-windows.bat` (once).
-   It installs what the viewer needs and puts a **MacBridge** shortcut on the
-   Desktop and in the Start menu.
-2. Open MacBridge. The first time, it asks for the Mac's address and the
-   pairing code; they are remembered in `%USERPROFILE%\.macbridge`.
+**2. On the PC:** double-click `install-windows.bat`. It installs what the
+viewer needs (offering to install Python if it is missing), puts **MacBridge**
+on the Desktop and in the Start menu, and opens it.
+
+**3. In MacBridge:** pick your Mac from the list (Macs on the same network
+that are ready show up by themselves) and type the pairing code. That is the
+whole setup; the address and code are remembered in `%USERPROFILE%\.macbridge`.
+
+If your Mac does not appear in the list, type its name or address instead; the
+Mac's installer prints both. The list only finds Macs on the same network
+segment, so across a VPN you always type the address.
+
+To run the agent by hand in a Terminal window instead of in the background,
+use `./start-agent.command`; it prints the address and pairing code itself.
+
+## Using it
 
 From then on, opening MacBridge checks the Mac and goes straight to its
 screen. If it cannot, the launcher says why:
@@ -74,15 +92,20 @@ useful for seeing error messages or passing options such as `--no-video`.
 - **Connection dot:** green is connected, yellow is a weak connection (slow
   round trips or data being resent), red is no connection. Point at it to see
   the Mac's address.
-- **Bottom bar:** frame rate, data rate and round-trip time, and buttons for
-  Mission Control, previous and next desktop, key capture and full screen.
-  Hide or show it with its switch or `Right Ctrl+B`.
+- **Bottom bar:** on the left, frame rate, data rate, video type and
+  round-trip time. In the middle, previous desktop, Mission Control and next
+  desktop. On the right, the key-capture switch (blue when shortcuts such as
+  Alt+Tab go to the Mac) and full screen. Point at a button to see its name.
+  Hide or show the bar with its switch in the title bar or `Right Ctrl+B`.
 - **Lost connection:** the window stays open, says so, and reconnects by
   itself when the Mac answers again.
 
 ## Running in the background (start and restart from the PC)
 
-On the Mac, once, in Terminal (or over SSH while you are logged in at the Mac):
+`install-mac.command` does everything in this section for you; read on if you
+want to do it by hand, change the agent's options, or understand what it set up.
+
+On the Mac, in Terminal (or over SSH while you are logged in at the Mac):
 
     ./macbridge-service.command install
 
@@ -237,6 +260,30 @@ pairing code, but it has not been hardened for exposure to the whole internet.
 The agent listens on every network the Mac is connected to. On a network you
 do not trust, such as public Wi-Fi, stop it
 (`./macbridge-service.command stop`) or block the port with the Mac's firewall.
+
+## Troubleshooting
+
+| What you see | What to try |
+| --- | --- |
+| The Mac is not in the setup list | Both machines must be on the same network. Check the agent is running (`./macbridge-service.command status` on the Mac), or type the Mac's name or address instead. Networks that isolate devices from each other (guest Wi-Fi) block the list and the connection. |
+| "Can't reach the Mac" | The Mac is off, asleep or on another network. If its address changed, use **Settings > Find my Mac**. |
+| Only the wallpaper shows, no windows | Screen Recording is not switched on for Python on the Mac. Run `install-mac.command` again; it opens the right page. |
+| The picture shows but clicks and keys do nothing | Accessibility is not switched on for Python on the Mac. Same fix. |
+| "That code was not accepted" | Run `./macbridge-service.command code` on the Mac and type the code it prints. |
+| The picture is soft or stutters | The network is the limit: prefer a cable or 5 GHz Wi-Fi, or lower the data rate with the agent's `--bitrate`. |
+| The window closes or will not open | Errors are kept in `%USERPROFILE%\.macbridge\viewer.log` and `launcher.log` on the PC, and `~/.macbridge/agent.log` on the Mac. |
+
+## What is in this folder
+
+| File | What it is |
+| --- | --- |
+| `install-mac.command`, `install-windows.bat` | one-time setup for each side |
+| `agent.py`, `capture.swift` | the Mac agent and its screen-capture helper |
+| `launcher.pyw`, `client.py` | the Windows launcher and viewer |
+| `protocol.py` | what the two sides say to each other |
+| `macbridge-service.command`, `start-agent.command` | run the agent in the background, or in a Terminal window |
+| `restart-agent.bat`, `MacBridge.bat` | console helpers on the PC: control the agent, or start the viewer with its output visible |
+| `bench.py` | checks and times the Mac side without a PC |
 
 ## Security
 

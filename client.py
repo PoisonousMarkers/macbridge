@@ -23,13 +23,14 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import warnings
 from pathlib import Path
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
+from protocol import (APP_VERSION, CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
                       auth_mac, recv_msg, send_json)
 
 try:  # H.264 video needs PyAV and NumPy; without them the agent sends JPEG
@@ -227,12 +228,14 @@ def fit_rect(image_size, window_size):
 
 
 BG = (16, 17, 20)
-BAR_BG = (24, 26, 31)
-BAR_LINE = (44, 48, 58)
-BAR_FG = (222, 226, 232)
-BAR_MUTED = (140, 147, 158)
-BTN_BG = (38, 42, 51)
-BTN_HOVER = (58, 64, 78)
+BAR_BG = (30, 30, 32)            # the same neutral dark as the title bar
+BAR_LINE = (52, 52, 56)
+BAR_FG = (226, 226, 230)
+BAR_MUTED = (146, 146, 153)
+BTN_BG = (46, 46, 50)
+BTN_HOVER = (66, 66, 72)
+KEYS_BG = (24, 62, 110)          # key capture switched on: macOS blue, dimmed
+KEYS_FG = (120, 186, 255)
 GOOD = (63, 185, 80)
 STATUS = {"good": GOOD, "weak": (254, 188, 46), "lost": (255, 95, 87)}
 TITLE_BG = (40, 40, 43)          # a dark macOS window's title bar
@@ -466,6 +469,10 @@ class Chrome:
         self.status = "good"  # good, weak or lost: the colour of the status dot
         self.lost = ""        # what is being done about a lost connection
         self.tip = None       # the dot's hover text, when not about a connection
+        self.anim = {}        # name -> (value, time): things gliding to a target
+        self.busy = False     # something is still moving: draw another frame soon
+        self.toast_shown = ""  # the message being faded out
+        self.pulse = False    # make the status dot breathe (checking, reconnecting)
         self.toast = None
         self.toast_until = 0.0
         self.help = False
@@ -478,6 +485,53 @@ class Chrome:
                 self.cache.clear()
             self.cache[key] = font.render(string, True, color)
         return self.cache[key]
+
+    def glide(self, name, target, speed=14.0, start=None):
+        """A value that eases toward target a little more each drawn frame.
+        The first time a name is seen it starts at start (default: target)."""
+        now = time.time()
+        value, last, aim = self.anim.get(name, (target if start is None else start, now, target))
+        if aim != target:
+            last = now  # it was at rest: the move starts from this frame
+        value += (target - value) * (1 - math.exp(-speed * min(now - last, 0.1)))
+        if abs(target - value) < 0.004:
+            value = target
+        else:
+            self.busy = True
+        self.anim[name] = (value, now, target)
+        return value
+
+    def restart(self, name, value=0.0):
+        """Make a gliding value start over (for example to fade new content in)."""
+        self.anim[name] = (value, time.time(), None)
+        self.busy = True
+
+    @staticmethod
+    def mix(a, b, t):
+        return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+
+    def warm(self, action, cold, hot):
+        """A button's colour, easing between its normal and pointed-at look."""
+        return self.mix(cold, hot, self.glide("hover:" + str(action),
+                                              1.0 if self.hover == action else 0.0, 18.0))
+
+    def spinner(self, screen, center, radius, color=BAR_FG):
+        """A macOS-style activity spinner: fading spokes going round."""
+        self.busy = True
+        spokes = 10
+        lead = int(time.time() * spokes * 1.1) % spokes
+        size = radius * 2 + 4
+        layer = pygame.Surface((size, size), pygame.SRCALPHA)
+        width = max(round(radius * 0.22), 2)
+        for i in range(spokes):
+            angle = math.tau * i / spokes
+            age = (lead - i) % spokes
+            alpha = int(255 * max(1 - age / spokes, 0.18))
+            dx, dy = math.sin(angle), -math.cos(angle)
+            start = (size / 2 + dx * radius * 0.45, size / 2 + dy * radius * 0.45)
+            end = (size / 2 + dx * radius, size / 2 + dy * radius)
+            pygame.draw.line(layer, (*color, alpha), start, end, width)
+        screen.blit(layer, layer.get_rect(center=center))
 
     def say(self, message, seconds=2.0):
         self.toast, self.toast_until = message, time.time() + seconds
@@ -617,10 +671,19 @@ class Chrome:
         for action in tools:
             rect = pygame.Rect(x - side, (h - side) // 2, side, side)
             hot = self.hover == action
-            if hot and action != "status":
-                pygame.draw.rect(screen, (64, 64, 68), rect, border_radius=int(6 * s))
+            if action != "status":
+                base = TITLE_BG if focused else TITLE_BG_IDLE
+                pygame.draw.rect(screen, self.warm(action, base, (64, 64, 68)), rect,
+                                 border_radius=int(6 * s))
             if action == "status":
-                self.disc(screen, rect.center, max(int(4 * s), 3), STATUS[self.status])
+                dot = max(int(4 * s), 3)
+                if self.pulse:  # breathing while waiting
+                    self.busy = True
+                    swell = (math.sin(time.time() * 4.2) + 1) / 2
+                    halo = self.icon("dot", (dot + int(3 * s)) * 2 + 1, STATUS[self.status]).copy()
+                    halo.set_alpha(int(70 * swell))
+                    screen.blit(halo, halo.get_rect(center=rect.center))
+                self.disc(screen, rect.center, dot, STATUS[self.status])
             else:
                 name = ("bar" if bar_shown else "bar_off") if action == "bar" else action
                 picture = self.icon(name, glyph, BAR_FG if hot else BAR_MUTED)
@@ -641,6 +704,9 @@ class Chrome:
             screen.blit(tip, tip.get_rect(center=box.center))
 
     def draw_bar(self, screen, grab):
+        """The bottom bar: readings on the left, the desktop controls as one
+        capsule in the middle, key capture and full screen on the right.
+        Buttons are icons; pointing at one says what it does."""
         w, h = screen.get_size()
         s = self.scale
         top = h - self.bar_h
@@ -648,66 +714,126 @@ class Chrome:
         pygame.draw.line(screen, BAR_LINE, (0, top), (w, top))
         mid = top + self.bar_h // 2
         glyph = int(16 * s)
-        gap = int(6 * s)
-        inner = int(7 * s)
-        # Buttons, laid out from the right edge: (icon, label, action).
+        gap = int(5 * s)
+        inner = int(9 * s)
+        tall = self.bar_h - 2 * gap
+        round_ = tall // 2
         self.buttons = []
-        x = w - self.pad
-        specs = [("full", "Full screen", "full"),
-                 ("keys", "Keys: Mac" if grab else "Keys: PC", "grab"),
-                 ("right", "", "space_right"), ("left", "", "space_left"),
-                 ("mission", "Mission Control", "mission")]
-        if not self.title_h:
-            specs.insert(0, ("help", "", "help"))
-        for picture, label, action in specs:
-            hot = self.hover == action
-            words = self.text(self.font, label, BAR_FG) if label else None
-            bw = glyph + 2 * inner + (words.get_width() + inner if words else 0)
-            rect = pygame.Rect(x - bw, top + gap, bw, self.bar_h - 2 * gap)
-            if rect.x < self.pad:
-                break  # window too narrow for the rest
-            pygame.draw.rect(screen, BTN_HOVER if hot else BTN_BG, rect, border_radius=int(6 * s))
-            image = self.icon(picture, glyph, BAR_FG if hot else BAR_MUTED)
-            screen.blit(image, image.get_rect(midleft=(rect.x + inner, mid)))
-            if words:
-                screen.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + inner, mid)))
+        tips = {"mission": "Mission Control", "space_left": "Previous desktop",
+                "space_right": "Next desktop", "full": "Full screen", "help": "Shortcuts",
+                "grab": "Shortcuts like Alt+Tab go to the Mac" if grab
+                        else "Shortcuts like Alt+Tab stay on the PC"}
+
+        def button(rect, picture, action, tint=None):
+            glow = self.glide("hover:" + action, 1.0 if self.hover == action else 0.0, 18.0)
+            if glow > 0:
+                layer = pygame.Surface(rect.size, pygame.SRCALPHA)
+                pygame.draw.rect(layer, (255, 255, 255, int(26 * glow)), layer.get_rect(),
+                                 border_radius=round_)
+                screen.blit(layer, rect)
+            color = tint or self.mix(BAR_MUTED, BAR_FG, glow)
+            image = self.icon(picture, glyph, color)
             self.buttons.append((rect, action))
-            # The two desktop arrows sit together as one pair.
-            x = rect.x - (max(int(2 * s), 1) if action == "space_right" else gap)
-        # Status on the left, as much as fits before the buttons.
-        left = self.pad
-        parts = [(self.font, self.stats, BAR_MUTED)]
-        if self.title_h:
-            if self.stats and left + glyph < x - self.pad:
-                image = self.icon("stats", glyph, BAR_MUTED)
-                screen.blit(image, image.get_rect(midleft=(left, mid)))
-                left += glyph + inner
-        else:  # no title bar: connection and address go here
+            return image
+
+        # Right: key capture (a switch that shows its state) and full screen.
+        x = w - self.pad
+        right = [("full", "full", "")]
+        if not self.title_h:
+            right.insert(0, ("help", "help", ""))
+        for picture, action, _ in right:
+            rect = pygame.Rect(x - tall - int(6 * s), top + gap, tall + int(6 * s), tall)
+            image = button(rect, picture, action)
+            screen.blit(image, image.get_rect(center=rect.center))
+            x = rect.x - int(4 * s)
+        on = self.glide("keys", 1.0 if grab else 0.0, 14.0)
+        words = self.text(self.small, "Mac" if grab else "PC", self.mix(BAR_MUTED, KEYS_FG, on))
+        rect = pygame.Rect(0, top + gap, glyph + words.get_width() + 2 * inner + int(6 * s), tall)
+        rect.right = x
+        pygame.draw.rect(screen, self.mix(BTN_BG, KEYS_BG, on), rect, border_radius=round_)
+        image = button(rect, "keys", "grab", tint=self.mix(BAR_MUTED, KEYS_FG, on))
+        screen.blit(image, image.get_rect(midleft=(rect.x + inner, mid)))
+        screen.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + int(6 * s), mid)))
+        right_edge = rect.x - self.pad
+
+        # Middle: previous desktop, Mission Control, next desktop, as one capsule.
+        cell = tall + int(10 * s)
+        group = pygame.Rect(0, top + gap, cell * 3, tall)
+        group.centerx = w // 2
+        if group.right > right_edge:
+            group.right = right_edge
+        left_edge = w
+        if group.x >= self.pad:
+            pygame.draw.rect(screen, BTN_BG, group, border_radius=round_)
+            for i, (picture, action) in enumerate((("left", "space_left"), ("mission", "mission"),
+                                                    ("right", "space_right"))):
+                rect = pygame.Rect(group.x + i * cell, group.y, cell, tall)
+                image = button(rect, picture, action)
+                screen.blit(image, image.get_rect(center=rect.center))
+            left_edge = group.x - self.pad
+        else:
+            left_edge = right_edge
+
+        # Left: the readings, as much as fits.
+        left = self.pad + int(2 * s)
+        if not self.title_h:  # no title bar: connection and address go here
             radius = int(4 * s)
             self.disc(screen, (left + radius, mid), radius, STATUS[self.status])
             left += 2 * radius + self.pad
-            parts = [(self.bold, self.host, BAR_FG), (self.font, self.stats, BAR_MUTED)]
-        for font, string, color in parts:
-            surface = self.text(font, string, color)
-            if left + surface.get_width() > x - self.pad:
+            name = self.text(self.bold, self.host, BAR_FG)
+            if left + name.get_width() < left_edge:
+                screen.blit(name, name.get_rect(midleft=(left, mid)))
+                left += name.get_width() + self.pad * 2
+        for i, part in enumerate(p for p in self.stats.split(" \u00b7 ") if p):
+            surface = self.text(self.small, part, BAR_MUTED)
+            if left + surface.get_width() + (self.pad * 2 if i else 0) > left_edge:
                 break
+            if i:  # a quiet divider between readings
+                pygame.draw.line(screen, BAR_LINE, (left + self.pad, mid - int(5 * s)),
+                                 (left + self.pad, mid + int(5 * s)))
+                left += self.pad * 2
             screen.blit(surface, surface.get_rect(midleft=(left, mid)))
-            left += surface.get_width() + self.pad * 2
+            left += surface.get_width()
+
+        # What the pointed-at button does, just above it.
+        shown = self.glide("bartip", 1.0 if self.hover in tips else 0.0, 16.0, start=0.0)
+        if self.hover in tips:
+            self.bar_tip = (tips[self.hover],
+                            next((r for r, act in self.buttons if act == self.hover), None))
+        label, anchor = getattr(self, "bar_tip", ("", None))
+        if shown > 0 and anchor:
+            tip = self.text(self.small, label, BAR_FG)
+            box = tip.get_rect().inflate(int(16 * s), int(10 * s))
+            box.midbottom = (anchor.centerx, top - int(6 * s) + int((1 - shown) * 4 * s))
+            box.clamp_ip(pygame.Rect(int(6 * s), 0, w - int(12 * s), h))
+            layer = pygame.Surface(box.size, pygame.SRCALPHA)
+            pygame.draw.rect(layer, (30, 30, 33), layer.get_rect(), border_radius=int(6 * s))
+            pygame.draw.rect(layer, (70, 70, 76), layer.get_rect(), 1, border_radius=int(6 * s))
+            layer.blit(tip, tip.get_rect(center=layer.get_rect().center))
+            layer.set_alpha(int(255 * shown))
+            screen.blit(layer, box)
 
     def draw_toast(self, screen, area):
-        if not self.toast:
+        if self.toast:
+            self.toast_shown = self.toast
+        shown = self.glide("toast", 1.0 if self.toast else 0.0, 12.0, start=0.0)
+        if shown <= 0 or not self.toast_shown:
             return
-        surface = self.text(self.font, self.toast, BAR_FG)
+        surface = self.text(self.font, self.toast_shown, BAR_FG)
         box = surface.get_rect().inflate(self.pad * 3, self.pad * 2)
-        box.midtop = (area.centerx, area.y + self.pad * 2)
+        box.midtop = (area.centerx, area.y + self.pad * 2 - int((1 - shown) * self.pad * 1.5))
         panel = pygame.Surface(box.size, pygame.SRCALPHA)
         pygame.draw.rect(panel, (20, 22, 27, 225), panel.get_rect(),
                          border_radius=box.h // 2)
+        panel.blit(surface, surface.get_rect(center=panel.get_rect().center))
+        panel.set_alpha(int(255 * shown))
         screen.blit(panel, box)
-        screen.blit(surface, surface.get_rect(center=box.center))
 
-    def draw_lost(self, screen, area):
+    def draw_lost(self, screen, area, active=True):
         """Dim the last picture and say the connection is gone."""
+        shown = self.glide("lost", 1.0 if active else 0.0, 9.0, start=0.0)
+        if shown <= 0:
+            return
         title = self.text(self.big, "Connection lost", BAR_FG)
         detail = self.text(self.font, self.lost, BAR_FG)
         hint = self.text(self.font, "Right Ctrl + Q or the red button closes MacBridge", BAR_MUTED)
@@ -725,15 +851,23 @@ class Chrome:
         dim.blit(title, (box.x + pad + 2 * radius + gap, y))
         y += title.get_height() + gap
         dim.blit(detail, (box.x + pad, y))
+        if active and self.lost.startswith("Trying"):
+            self.spinner(dim, (box.right - pad - radius, y + detail.get_height() // 2), radius + 2)
         y += detail.get_height() + 2 * gap
         dim.blit(hint, (box.x + pad, y))
+        dim.set_alpha(int(255 * shown))
         screen.blit(dim, area.topleft)
 
     def draw_splash(self, screen, area, message):
         surface = self.text(self.big, message, BAR_MUTED)
-        screen.blit(surface, surface.get_rect(center=area.center))
+        radius = int(13 * self.scale)
+        self.spinner(screen, (area.centerx, area.centery - radius * 2), radius, BAR_MUTED)
+        screen.blit(surface, surface.get_rect(center=(area.centerx, area.centery + radius)))
 
     def draw_help(self, screen, area):
+        shown = self.glide("help", 1.0 if self.help else 0.0, 14.0, start=0.0)
+        if shown <= 0:
+            return
         rows = [(self.text(self.bold, keys, BAR_FG), self.text(self.font, what, BAR_MUTED))
                 for keys, what in HELP]
         title = self.text(self.big, "MacBridge shortcuts", BAR_FG)
@@ -756,7 +890,8 @@ class Chrome:
             dim.blit(what, (box.x + pad + col, y))
             y += line
         dim.blit(foot, (box.x + pad, y + line // 3))
-        screen.blit(dim, area.topleft)
+        dim.set_alpha(int(255 * shown))
+        screen.blit(dim, (area.x, area.y + int((1 - shown) * self.pad)))
 
 
 def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect=None):
@@ -1008,6 +1143,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         nonlocal rect, scaled
         area = area_rect()
         top, bottom = edges()
+        chrome.busy = False
+        chrome.pulse = lost
         screen.fill(BG)
         if image is not None:
             rect = fit_rect(image.get_size(), area.size).move(area.topleft)
@@ -1015,17 +1152,21 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                 scaled = (image if rect.size == image.get_size()
                           else pygame.transform.smoothscale(image, rect.size))
             screen.blit(scaled, rect)
+            fade = chrome.glide("picture", 1.0, 7.0, start=0.0)  # the first picture fades in
+            if fade < 1:
+                veil = pygame.Surface(area.size)
+                veil.fill(BG)
+                veil.set_alpha(int(255 * (1 - fade)))
+                screen.blit(veil, area.topleft)
         else:
             rect = area
             if not lost:
                 chrome.draw_splash(screen, area, "Waiting for the Mac's picture…")
-        if lost:
-            chrome.draw_lost(screen, area)
+        chrome.draw_lost(screen, area, lost)
         if bottom:
             chrome.draw_bar(screen, grab)
         chrome.draw_toast(screen, area)
-        if chrome.help:
-            chrome.draw_help(screen, area)
+        chrome.draw_help(screen, area)
         if top:
             chrome.draw_title(screen, pygame.key.get_focused(), show_bar)
             if hook:
@@ -1079,7 +1220,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         # Sleep until input or a frame arrives (the receiver posts WAKE), so
         # neither waits for the next tick; the timeout keeps the clipboard and
         # disconnect checks running.
-        first = pygame.event.wait(50)
+        first = pygame.event.wait(15 if chrome.busy else 50)  # animating: next frame soon
         for e in [first] + pygame.event.get():
             if e.type == pygame.QUIT:
                 running = False
@@ -1293,7 +1434,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if chrome.toast and now > chrome.toast_until:
             chrome.toast, dirty = None, True
 
-        if dirty:
+        if dirty or chrome.busy:
             compose()
 
         if quit_after and time.time() - started > quit_after:
@@ -1310,8 +1451,34 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     return frames
 
 
+def log_crashes(name):
+    """Keep unexpected errors in ~/.macbridge/<name>.log. Started from the
+    shortcut there is no console, so without this they would vanish."""
+    path = Path.home() / ".macbridge" / f"{name}.log"
+
+    def record(kind, value, trace):
+        try:
+            path.parent.mkdir(exist_ok=True)
+            old = path.read_text(encoding="utf-8")[-20000:] if path.exists() else ""
+            report = "".join(traceback.format_exception(kind, value, trace))
+            path.write_text(f"{old}--- {time.strftime('%Y-%m-%d %H:%M:%S')}  "
+                            f"MacBridge {APP_VERSION}\n{report}\n", encoding="utf-8")
+        except OSError:
+            pass
+        sys.__excepthook__(kind, value, trace)
+
+    def from_thread(args):
+        if not issubclass(args.exc_type, (OSError, SystemExit)):  # a dropped link is not a crash
+            record(args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = record
+    threading.excepthook = from_thread
+
+
 def main():
+    log_crashes("viewer")
     ap = argparse.ArgumentParser(description="MacBridge viewer (run on the PC)")
+    ap.add_argument("--version", action="version", version=f"MacBridge {APP_VERSION}")
     ap.add_argument("host", nargs="?", help="Mac address shown by the agent")
     ap.add_argument("--code", help="pairing code shown by the agent")
     ap.add_argument("--port", type=int, default=PORT)
