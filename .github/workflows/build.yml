@@ -1,6 +1,6 @@
 # Builds the installable apps: MacBridge-Setup.exe for Windows and
 # MacBridge.dmg for the Mac. Runs when a version tag (v1.2.3) is pushed, which
-# also publishes them as a release, or by hand from the Actions tab.
+# also adds them to that version's release, or by hand from the Actions tab.
 name: Build apps
 
 on:
@@ -58,17 +58,43 @@ jobs:
           path: dist/MacBridge.dmg
           if-no-files-found: error
 
-  release:
+# A version tag publishes the release. Each half adds its own file, so a Mac
+# build that GitHub cannot schedule does not hold back the Windows installer,
+# and a disk image that was built on a real Mac and attached by hand is kept.
+  release-windows:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, mac]
+    needs: windows
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" MacBridge-Setup.exe MacBridge.dmg
-          --repo "$GITHUB_REPOSITORY" --title "MacBridge $GITHUB_REF_NAME" --generate-notes
+          name: MacBridge-Setup
+      - name: Add the installer to the release
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "MacBridge $GITHUB_REF_NAME" --generate-notes ||
+            true
+          gh release upload "$GITHUB_REF_NAME" MacBridge-Setup.exe --repo "$GITHUB_REPOSITORY" --clobber
+
+  release-mac:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: mac
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MacBridge-dmg
+      - name: Add the disk image to the release, unless it already has one
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "MacBridge $GITHUB_REF_NAME" --generate-notes ||
+            true
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx MacBridge.dmg; then
+            echo "The release already has MacBridge.dmg: keeping it."
+          else
+            gh release upload "$GITHUB_REF_NAME" MacBridge.dmg --repo "$GITHUB_REPOSITORY"
+          fi
