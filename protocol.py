@@ -6,6 +6,10 @@ Every message is: 1 type byte, 4-byte big-endian length, payload.
   R = a changed part of the screen: x and y of its top-left corner in the last
       F frame (two big-endian uint16), then a JPEG to draw there. Sent only to
       viewers that put "regions": 1 in their "view" message.
+  V = one H.264 picture: a flags byte (1 = key frame, decodable by itself),
+      then the Annex-B data. Sent instead of F/R to viewers that put
+      "video": 1 in their "view" message, when the agent can encode video.
+      The viewer may send {"t": "key"} to ask for a fresh key frame.
 """
 import hashlib
 import hmac
@@ -17,6 +21,7 @@ VERSION = 1
 MSG_JSON = b"J"
 MSG_FRAME = b"F"
 MSG_REGION = b"R"
+MSG_VIDEO = b"V"
 MAX_LEN = 64 * 1024 * 1024
 CLIP_MAX = 1_000_000  # longest clipboard text that is synced
 

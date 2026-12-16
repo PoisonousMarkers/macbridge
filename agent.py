@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import queue
 import secrets
 import signal
 import socket
@@ -25,12 +26,14 @@ from PIL import Image, ImageChops
 from pynput.keyboard import Controller as Keyboard, Key, KeyCode
 from pynput.mouse import Button, Controller as Mouse
 
-from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, PORT, VERSION,
-                      auth_mac, recv_msg, send_json, send_msg)
+from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
+                      VERSION, auth_mac, recv_msg, send_json, send_msg)
 
 CONFIG_DIR = Path.home() / ".macbridge"
 BUTTONS = {1: Button.left, 2: Button.middle, 3: Button.right}
 AUTH_LOCK = threading.Lock()
+HELPER_SRC = Path(__file__).resolve().with_name("capture.swift")
+HELPER_BIN = Path(__file__).resolve().with_name(".build") / "mbcapture"
 CLIPBOARD_OK = sys.platform == "darwin"
 _UTF8 = {**os.environ, "LANG": "en_US.UTF-8"}
 
@@ -98,6 +101,30 @@ def check_permissions():
         print("  then restart the agent.")
 
 
+def capture_helper():
+    """Path of the native capture and H.264 helper, compiled on first use.
+    None if it cannot be built (no Xcode tools); the agent then sends JPEG."""
+    if sys.platform != "darwin" or not HELPER_SRC.exists():
+        return None
+    if HELPER_BIN.exists() and HELPER_BIN.stat().st_mtime >= HELPER_SRC.stat().st_mtime:
+        return HELPER_BIN
+    print("  Building the video helper (once, about 10 seconds)...", flush=True)
+    try:
+        HELPER_BIN.parent.mkdir(exist_ok=True)
+        built = subprocess.run(
+            ["xcrun", "swiftc", "-O", "-swift-version", "5", str(HELPER_SRC),
+             "-o", str(HELPER_BIN)], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  Video helper not built ({e!r}); using JPEG.")
+        return None
+    if built.returncode != 0:
+        lines = (built.stderr or built.stdout).strip().splitlines()
+        print(f"  Video helper not built ({lines[-1] if lines else 'swiftc failed'}); "
+              "using JPEG. Install Xcode or its command line tools for video.")
+        return None
+    return HELPER_BIN
+
+
 def lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -162,8 +189,20 @@ class Stats:
                        waiting=100 * self.waiting / span)
             self._reset(now)
         self.history.append(row)
+        del self.history[:-3600]  # an hour is plenty
         if self.show:
             print("  " + self.line(row), flush=True)
+
+    def summary(self):
+        """Averages over the seconds in which frames were sent, for the log."""
+        rows = [r for r in self.history if r["frames"]]
+        if not rows:
+            return "no frames sent"
+        n = len(rows)
+        return (f"{sum(r['fps'] for r in rows) / n:.1f} fps while the screen changed, "
+                f"{sum(r['age'] for r in rows) / n:.1f} ms screen-to-sent, "
+                f"{sum(r['mbit'] for r in rows) / n:.1f} Mbit/s, "
+                f"waiting on viewer {sum(r['waiting'] for r in rows) / n:.0f}%")
 
     @staticmethod
     def line(r):
@@ -208,6 +247,20 @@ def scaled_size(width, height, viewport):
     if scale >= 1.0:
         return width, height
     return max(int(width * scale), 1), max(int(height * scale), 1)
+
+
+def pixel_size(mon):
+    """The monitor's size in real pixels (mss reports points)."""
+    try:
+        import Quartz
+        err, ids, n = Quartz.CGGetDisplaysWithPoint((mon["left"] + 1, mon["top"] + 1), 1, None, None)
+        mode = Quartz.CGDisplayCopyDisplayMode(ids[0])
+        w, h = Quartz.CGDisplayModeGetPixelWidth(mode), Quartz.CGDisplayModeGetPixelHeight(mode)
+        if w >= mon["width"] and h >= mon["height"]:
+            return w, h
+    except Exception:
+        pass
+    return mon["width"], mon["height"]
 
 
 def scaled_region(box, src, dst):
@@ -310,6 +363,10 @@ class Session:
         self.acked = 0
         self.viewport = None
         self.regions = False  # viewer understands changed-region frames
+        self.video = False    # viewer can decode H.264
+        self.viewed = threading.Event()  # the viewer said how big its window is
+        self.want_key = False
+        self.helper_args = []  # extra helper options (tests)
         self.force = True
         self.always_full = False  # bench.py: treat every grab as a full change
         self.inj = Injector()
@@ -336,7 +393,13 @@ class Session:
                 elif t == "view":
                     self.viewport = (max(int(m["w"]), 64), max(int(m["h"]), 64))
                     self.regions = bool(m.get("regions"))
+                    self.video = bool(m.get("video"))
                     self.force = True
+                    self.viewed.set()
+                    with self.cond:
+                        self.cond.notify_all()
+                elif t == "key":
+                    self.want_key = True
                 elif t == "clip":
                     self.clip_in(m.get("text"))
                 elif not self.args.view_only:
@@ -493,37 +556,173 @@ class Session:
         stats.add("encode", clock() - t0)
         return (MSG_FRAME if full else MSG_REGION), buf.getvalue(), target
 
+    def monitor(self):
+        with (getattr(mss, "MSS", None) or mss.mss)() as sct:
+            return dict(sct.monitors[self.args.monitor])
+
+    def run_video(self):
+        """Stream H.264 from the capture helper. Returns when the session ends,
+        or when video cannot continue and JPEG should take over."""
+        helper = getattr(self.args, "helper", None)
+        if not helper or not self.video:
+            return
+        mon = self.monitor()
+        self.inj.mon = mon
+        while self.alive and self.video:
+            viewport = self.viewport
+            # Video may use the display's real pixels, so a large viewer window
+            # gets a sharper picture than the point size mss grabs.
+            sharp = pixel_size(mon)
+            width, height = scaled_size(sharp[0], sharp[1], viewport)
+            cmd = [str(helper), "--width", str(width), "--height", str(height),
+                   "--fps", str(self.args.fps),
+                   "--bitrate", str(int(self.args.bitrate * 1_000_000)),
+                   "--origin-x", str(mon["left"]), "--origin-y", str(mon["top"])]
+            try:
+                proc = subprocess.Popen(cmd + self.helper_args, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except OSError as e:
+                print(f"  video helper did not start ({e}); using JPEG")
+                return
+            packets = queue.Queue()
+            threading.Thread(target=self.helper_out, args=(proc, packets), daemon=True).start()
+            threading.Thread(target=self.helper_err, args=(proc,), daemon=True).start()
+            try:
+                ended = self.pump_video(proc, packets, viewport)
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.terminate()
+                try:
+                    proc.wait(2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if ended:  # the helper stopped by itself
+                if self.alive:
+                    print("  video stopped; using JPEG for this viewer")
+                return
+
+    @staticmethod
+    def helper_out(proc, packets):
+        """Read [type][uint32 length][uint16 ms][H.264] packets from the helper."""
+        read = proc.stdout.read
+        try:
+            while True:
+                head = read(5)
+                if len(head) < 5:
+                    break
+                (length,) = struct.unpack(">I", head[1:])
+                body = read(length)
+                if len(body) < length or length < 2:
+                    break
+                packets.put((head[:1] == b"K", struct.unpack(">H", body[:2])[0], body[2:]))
+        except (OSError, ValueError):
+            pass
+        packets.put(None)
+
+    @staticmethod
+    def helper_err(proc):
+        try:
+            for line in proc.stderr:
+                print("  video: " + line.decode("utf-8", "replace").rstrip(), flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def pump_video(self, proc, packets, viewport):
+        """Forward packets until the window size changes (returns False) or the
+        helper ends (returns True)."""
+        stats = self.stats
+        skipping = False  # viewer fell behind: drop until a fresh key frame
+        asked = False
+        started = time.perf_counter()
+        first = True
+        while self.alive:
+            stats.tick()
+            if self.viewport != viewport or not self.video:
+                return False
+            try:
+                packet = packets.get(timeout=0.2)
+            except queue.Empty:
+                if first and time.perf_counter() - started > 5:
+                    print("  video helper sent nothing in 5 seconds")
+                    return True
+                continue
+            if packet is None:
+                return True
+            key, late, data = packet
+            if first:
+                print("  sending H.264 video", flush=True)
+            first = False
+            behind = self.sent - self.acked
+            if not skipping and behind >= 15:
+                skipping, asked = True, False
+            if self.want_key:
+                self.want_key = False
+                skipping, asked = True, False
+            if skipping:
+                if key and behind <= 3:
+                    skipping = False
+                else:
+                    if not asked and behind <= 3:
+                        asked = True
+                        try:
+                            proc.stdin.write(b"k\n")
+                            proc.stdin.flush()
+                        except OSError:
+                            return True
+                    continue
+            t0 = time.perf_counter()
+            with self.send_lock:
+                send_msg(self.conn, MSG_VIDEO, (b"\x01" if key else b"\x00") + data)
+            took = time.perf_counter() - t0
+            stats.add("encode", late / 1000)
+            stats.add("send", took)
+            stats.frame(len(data), key, late / 1000 + took)
+            stats.grabbed()
+            with self.cond:
+                self.sent += 1
+        return False
+
     def run(self):
         threading.Thread(target=self.reader, daemon=True).start()
         if self.args.clipboard:
             threading.Thread(target=self.clip_watch, daemon=True).start()
-        threading.Thread(target=self.capture, daemon=True).start()
-        prev = None  # (size, raw, sent size) of the grab the viewer has
+        self.viewed.wait(3)  # sizes and abilities arrive in the first message
         try:
-            while self.alive:
-                self.stats.tick()
-                shot = self.next_shot()
-                if shot is None:
-                    continue
-                grabbed, size, raw = shot
-                out = self.encode(size, raw, prev)
-                if out is None:
-                    continue
-                kind, payload, target = out
-                prev = (size, raw, target)
-                t0 = time.perf_counter()
-                with self.send_lock:
-                    send_msg(self.conn, kind, payload)
-                now = time.perf_counter()
-                self.stats.add("send", now - t0)
-                self.stats.frame(len(payload), kind == MSG_FRAME, now - grabbed)
-                with self.cond:
-                    self.sent += 1
+            self.run_video()
+            if self.alive:
+                self.force = True
+                self.run_jpeg()
         except OSError:
             pass
         finally:
             self.stop()
             self.inj.release_all()
+
+    def run_jpeg(self):
+        threading.Thread(target=self.capture, daemon=True).start()
+        prev = None  # (size, raw, sent size) of the grab the viewer has
+        while self.alive:
+            self.stats.tick()
+            shot = self.next_shot()
+            if shot is None:
+                continue
+            grabbed, size, raw = shot
+            out = self.encode(size, raw, prev)
+            if out is None:
+                continue
+            kind, payload, target = out
+            prev = (size, raw, target)
+            t0 = time.perf_counter()
+            with self.send_lock:
+                send_msg(self.conn, kind, payload)
+            now = time.perf_counter()
+            self.stats.add("send", now - t0)
+            self.stats.frame(len(payload), kind == MSG_FRAME, now - grabbed)
+            with self.cond:
+                self.sent += 1
 
 
 def authenticate(conn, code, cert_der):
@@ -548,6 +747,10 @@ def main():
     ap.add_argument("--quality", type=int, default=80, help="JPEG quality 1-95")
     ap.add_argument("--monitor", type=int, default=1, help="1 = main display")
     ap.add_argument("--view-only", action="store_true", help="ignore viewer input")
+    ap.add_argument("--no-video", dest="video", action="store_false",
+                    help="always send JPEG, never H.264 video")
+    ap.add_argument("--bitrate", type=float, default=20,
+                    help="video data rate in Mbit/s (default 20)")
     ap.add_argument("--stats", action="store_true",
                     help="print frame rate and per-stage timing every second")
     ap.add_argument("--show-code", action="store_true",
@@ -556,6 +759,7 @@ def main():
                     help="do not share the clipboard")
     args = ap.parse_args()
     args.fps = min(max(args.fps, 1), 240)
+    args.bitrate = min(max(args.bitrate, 0.5), 200)
     args.clipboard = args.clipboard and CLIPBOARD_OK
 
     CONFIG_DIR.mkdir(exist_ok=True)
@@ -585,6 +789,9 @@ def main():
     else:  # output is going to a log file: keep the code out of it
         print("  Pairing code: not logged; run agent.py --show-code to see it")
     check_permissions()
+    args.helper = capture_helper() if args.video else None
+    print("  Video: " + ("H.264 for viewers that support it, otherwise JPEG"
+                         if args.helper else "off, sending JPEG"))
     print("  Ctrl+C to stop.")
 
     def terminate(*_):  # launchd stops the agent with SIGTERM
@@ -612,9 +819,10 @@ def main():
                 continue
             print(f"  viewer connected from {addr[0]}")
             conn.settimeout(None)
-            Session(conn, args).run()
+            session = Session(conn, args)
+            session.run()
             conn.close()
-            print("  viewer disconnected")
+            print(f"  viewer disconnected ({session.stats.summary()})", flush=True)
     except KeyboardInterrupt:
         print("\nstopped")
 

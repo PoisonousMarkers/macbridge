@@ -23,8 +23,14 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, PORT, auth_mac,
-                      recv_msg, send_json)
+from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT,
+                      auth_mac, recv_msg, send_json)
+
+try:  # H.264 video needs PyAV and NumPy; without them the agent sends JPEG
+    import av
+    import numpy  # noqa: F401  (used by av to hand over pixels)
+except ImportError:
+    av = None
 
 CONFIG = Path.home() / ".macbridge" / "client.json"
 HOST_KEY = pygame.K_RCTRL
@@ -85,8 +91,9 @@ def connect(host, port, code):
 class Receiver(threading.Thread):
     """Queues frames for the main loop, which draws and acks them.
 
-    A whole-screen frame (F) replaces everything queued before it; changed
-    regions (R) build on the frame before them, so none may be dropped.
+    A whole-screen frame (F, or a video key frame) replaces everything queued
+    before it; changed regions (R) and other video frames (V) build on what
+    came before them, so none may be dropped.
     """
 
     def __init__(self, sock):
@@ -102,10 +109,10 @@ class Receiver(threading.Thread):
         try:
             while True:
                 kind, payload = recv_msg(self.sock)
-                if kind == MSG_FRAME or kind == MSG_REGION:
+                if kind in (MSG_FRAME, MSG_REGION, MSG_VIDEO):
                     with self.lock:
-                        if kind == MSG_FRAME:
-                            self.frames.clear()
+                        if kind == MSG_FRAME or (kind == MSG_VIDEO and payload[:1] == b"\x01"):
+                            self.frames.clear()  # a whole picture: older ones are moot
                         self.frames.append((kind, payload))
                         self.unacked += 1
                     wake()
@@ -151,6 +158,37 @@ def draw(image, kind, data):
     return image
 
 
+class VideoDecoder:
+    """Decodes the agent's H.264 stream into pygame surfaces."""
+
+    def __init__(self):
+        self.ctx = None
+        self.pending = None  # newest decoded picture not yet turned into a surface
+        self.broken = False  # set when the stream cannot be decoded: ask for a key frame
+
+    def feed(self, data):
+        key = data[:1] == b"\x01"
+        if key:
+            self.ctx = av.CodecContext.create("h264", "r")
+            self.ctx.thread_type = "SLICE"  # frame threading would delay pictures
+        elif self.ctx is None:
+            return  # joined mid-stream: wait for a key frame
+        try:
+            for frame in self.ctx.decode(av.Packet(data[1:])):
+                self.pending = frame
+        except Exception:  # av raises several error types for damaged data
+            self.ctx = None
+            self.broken = True
+
+    def surface(self):
+        """The newest picture as a surface, or None if nothing new was decoded."""
+        frame, self.pending = self.pending, None
+        if frame is None:
+            return None
+        pixels = frame.to_ndarray(format="bgra")
+        return pygame.image.frombuffer(pixels, (frame.width, frame.height), "BGRA").convert()
+
+
 def set_grab(on):
     """Send system keys (Win, Alt+Tab) to the Mac instead of Windows."""
     try:
@@ -172,7 +210,7 @@ def fit_rect(image_size, window_size):
     return pygame.Rect((ww - w) // 2, (wh - h) // 2, w, h)
 
 
-def run(sock, quit_after=None, clipboard=True):
+def run(sock, quit_after=None, clipboard=True, video=True):
     try:  # crisp pixels on scaled Windows displays
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -194,9 +232,11 @@ def run(sock, quit_after=None, clipboard=True):
         except OSError:
             rx.dead = True
 
+    decoder = VideoDecoder() if (video and av is not None) else None
+
     def send_view():
         send({"t": "view", "w": screen.get_width(), "h": screen.get_height(),
-              "regions": 1})
+              "regions": 1, "video": int(decoder is not None)})
 
     send_view()
 
@@ -280,12 +320,24 @@ def run(sock, quit_after=None, clipboard=True):
 
         queued, n = rx.take()
         for kind, data in queued:
+            if kind == MSG_VIDEO:
+                if decoder is not None:
+                    decoder.feed(data)
+                    frames += 1
+                continue
             try:
                 image = draw(image, kind, data)
                 scaled, dirty = None, True
                 frames += 1
             except pygame.error:
                 pass
+        if decoder is not None:
+            picture = decoder.surface()
+            if picture is not None:
+                image, scaled, dirty = picture, None, True
+            if decoder.broken:
+                decoder.broken = False
+                send({"t": "key"})
         if n:
             send({"t": "a", "n": n})
 
@@ -332,6 +384,8 @@ def main():
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--no-clipboard", dest="clipboard", action="store_false",
                     help="do not share the clipboard")
+    ap.add_argument("--no-video", dest="video", action="store_false",
+                    help="ask for JPEG instead of H.264 video")
     ap.add_argument("--quit-after", type=float, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -350,7 +404,9 @@ def main():
     CONFIG.parent.mkdir(exist_ok=True)
     CONFIG.write_text(json.dumps({"host": host, "code": code}))
 
-    frames = run(sock, args.quit_after, args.clipboard)
+    if args.video and av is None:
+        print("Video decoding is not installed (pip install av numpy); using JPEG.")
+    frames = run(sock, args.quit_after, args.clipboard, args.video)
     sock.close()
     if args.quit_after:
         print(f"frames shown: {frames}")
