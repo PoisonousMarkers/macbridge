@@ -6,6 +6,7 @@ Runs without a console window (start it with pythonw).
 
     launcher.pyw              normal start
     launcher.pyw --install    put MacBridge shortcuts on the Desktop and Start menu
+    launcher.pyw --service X  run a service command on the Mac (see restart-agent.bat)
 """
 import ctypes
 import json
@@ -557,10 +558,28 @@ class App:
         self.check()
 
 
+def service_from_console(action):
+    """restart-agent.bat: run one service command on the Mac, in this console."""
+    client, launch = load(CLIENT_CFG), load(LAUNCH_CFG)
+    if action not in ("start", "stop", "restart", "status", "log", "code"):
+        return f"Unknown command '{action}'. Use start, stop, restart, status, log or code."
+    if not client.get("host") or not launch.get("user"):
+        return ("The Mac's address or user name is not set. Open MacBridge, "
+                "choose Settings and fill them in.")
+    target = f"{launch['user']}@{client['host']}"
+    remote = f"{launch.get('folder', DEFAULT_DIR)}/macbridge-service.command {action}"
+    # The optional launcher key may be limited to these four commands.
+    use_key = SSH_KEY.exists() and action in ("start", "stop", "restart", "status")
+    key = ["-i", str(SSH_KEY)] if use_key else []
+    return subprocess.call(["ssh", *key, target, remote])  # asks for the password if needed
+
+
 def main():
     if "--install" in sys.argv:
         install_shortcuts()
         return
+    if "--service" in sys.argv:
+        sys.exit(service_from_console((sys.argv[sys.argv.index("--service") + 1:] or [""])[0]))
     try:  # share one taskbar button with the viewer and the pinned shortcut
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:

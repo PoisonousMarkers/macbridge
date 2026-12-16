@@ -1,11 +1,28 @@
 # MacBridge
 
-Control a Mac from a Windows PC on the same network. The Mac's screen shows
-in a window on the PC, and your mouse and keyboard drive the real machine.
+Control a Mac from a Windows PC. The Mac's real screen shows in a window on
+the PC, and the PC's mouse, keyboard and clipboard drive it, like a virtual
+machine that happens to be the actual Mac.
+
+- Hardware-encoded H.264 video at up to 60 frames a second, with a JPEG fallback
+- A PC mouse and wheel translated into what a Mac expects from a trackpad
+- Two-way text clipboard
+- A one-click Windows launcher that can turn the Mac side on when it is off
+- TLS encryption and a pairing code; no account, no cloud service
+
+It is made of a small Python agent on the Mac (`agent.py`) and a viewer on the
+PC (`client.py`, started by `launcher.pyw`).
+
+## What you need
+
+- A Mac with Python 3.9 or newer and Xcode or its command line tools (for the
+  video helper; without them the agent falls back to JPEG)
+- A Windows 10 or 11 PC with Python 3 (the `py` launcher)
+- Both on the same network, or joined by a VPN (see "Networks" below)
 
 ## On the Mac (once)
 
-1. Copy this folder to the Mac (leave out `.venv`).
+1. Put this folder on the Mac, for example with `git clone`.
 2. In Terminal: `chmod +x start-agent.command`, then double-click
    `start-agent.command` (or run `./start-agent.command`).
 3. Allow Terminal under System Settings > Privacy & Security >
@@ -17,8 +34,51 @@ To have it run by itself instead, see "Running in the background" below.
 
 ## On the PC
 
-Double-click `MacBridge.bat`. The first time, enter the Mac's address and
-the pairing code; they are remembered in `%USERPROFILE%\.macbridge`.
+1. Put this folder on the PC and double-click `install-windows.bat` (once).
+   It installs what the viewer needs and puts a **MacBridge** shortcut on the
+   Desktop and in the Start menu.
+2. Open MacBridge. The first time, it asks for the Mac's address and the
+   pairing code; they are remembered in `%USERPROFILE%\.macbridge`.
+
+From then on, opening MacBridge checks the Mac and goes straight to its
+screen. If it cannot, the launcher says why:
+
+| It says | Meaning | What you can do |
+| --- | --- | --- |
+| Can't reach the Mac | Off, asleep, or not on the network | Wake it; MacBridge connects by itself once it answers |
+| MacBridge is off on the Mac | The Mac is reachable but the agent is not running | **Turn on** starts it over SSH |
+| The Mac isn't answering | The agent is running but stuck | **Restart agent** |
+| Pairing code rejected | The saved code is out of date | Enter the current one in **Settings** |
+
+**Turn on** and **Restart agent** need the background service on the Mac (next
+section), Remote Login switched on there (System Settings > General > Sharing)
+and your Mac user name in MacBridge's Settings. They cannot wake a sleeping
+Mac. By default a console window opens for your Mac password. To skip that,
+make a key for the launcher on the PC and add it to the Mac:
+
+    ssh-keygen -t ed25519 -N "" -f %USERPROFILE%\.ssh\macbridge_ed25519
+    type %USERPROFILE%\.ssh\macbridge_ed25519.pub | ssh you@your-mac "cat >> ~/.ssh/authorized_keys"
+
+The launcher uses that key when it exists. A key without a passphrase lets
+anything running as you on the PC log in to the Mac, so consider limiting it to
+the service script with a `command="..."` prefix in `authorized_keys`.
+
+`MacBridge.bat` still starts the viewer directly in a console window, which is
+useful for seeing error messages or passing options such as `--no-video`.
+
+## The viewer window
+
+- **Title bar:** red closes, yellow minimises, green is full screen. On the
+  right are a connection dot, a switch for the bottom bar, and **?** for the
+  list of shortcuts.
+- **Connection dot:** green is connected, yellow is a weak connection (slow
+  round trips or data being resent), red is no connection. Point at it to see
+  the Mac's address.
+- **Bottom bar:** frame rate, data rate and round-trip time, and buttons for
+  Mission Control, previous and next desktop, key capture and full screen.
+  Hide or show it with its switch or `Right Ctrl+B`.
+- **Lost connection:** the window stays open, says so, and reconnects by
+  itself when the Mac answers again.
 
 ## Running in the background (start and restart from the PC)
 
@@ -66,10 +126,11 @@ The pairing code is never written to the log; use `code` (or
 `agent.py --show-code`) to see it. You must be logged in at the Mac: the agent
 runs inside your desktop session and cannot start at the login window.
 
-From the PC, double-click `restart-agent.bat` to restart the agent over SSH
-(it asks for your Mac password; Remote Login must be on in System Settings >
-General > Sharing). `restart-agent.bat status` and the other commands work the
-same way. The Mac's user, address and folder are set at the top of that file.
+From the PC, the launcher's **Turn on** and **Restart agent** buttons do this
+for you. `restart-agent.bat` does the same from a console (it asks for your
+Mac password unless the launcher key is set up), and takes the other commands
+too, for example `restart-agent.bat status`. It uses the Mac address, user
+name and folder saved in MacBridge's Settings.
 
 ## Keys
 
@@ -79,8 +140,14 @@ same way. The Mac's user, address and folder are set at the top of that file.
 | Windows key | Control |
 | Alt | Option |
 
-Right Ctrl is the host key: `Right Ctrl+F` fullscreen, `Right Ctrl+G`
-toggle capture of system keys (Win, Alt+Tab), `Right Ctrl+Q` quit.
+Right Ctrl is the host key. Tap it by itself for the list of shortcuts.
+
+| Shortcut | What it does |
+| --- | --- |
+| `Right Ctrl+F` | Full screen on or off |
+| `Right Ctrl+B` | Show or hide the bottom bar |
+| `Right Ctrl+G` | Send the Windows key and Alt+Tab to the Mac, or keep them on the PC |
+| `Right Ctrl+Q` | Disconnect |
 
 ## Mouse and scrolling
 
@@ -134,8 +201,8 @@ macOS hands over the screen already scaled to the viewer's window
 (ScreenCaptureKit), up to 60 frames a second, and nothing is sent while the
 screen is still. The first time it runs, the agent compiles a small helper
 from `capture.swift` (about 10 seconds; needs Xcode or its command line
-tools). On the PC, `MacBridge.bat` installs the two extra packages the viewer
-needs to decode it (`av` and `numpy`).
+tools). On the PC, `install-windows.bat` installs the two extra packages the
+viewer needs to decode it (`av` and `numpy`).
 
 If video is not possible (an older viewer or agent, the helper cannot be
 built, `av` is missing, or capture fails) the agent falls back to JPEG: the
@@ -156,8 +223,29 @@ capture, input and the clipboard (the pointer moves a few pixels and Shift is
 tapped), and times each stage of the JPEG path and then the video path.
 Results are saved to `bench-results.txt`.
 
+## Networks
+
+MacBridge connects straight from the PC to the Mac on port 47800, so the two
+must be able to reach each other: the same home or office network, wired or
+Wi-Fi.
+
+To use it from somewhere else, join both machines with a private VPN such as
+Tailscale or WireGuard and enter the Mac's VPN address in Settings. Do not
+forward the port on your router: the connection is encrypted and needs the
+pairing code, but it has not been hardened for exposure to the whole internet.
+
+The agent listens on every network the Mac is connected to. On a network you
+do not trust, such as public Wi-Fi, stop it
+(`./macbridge-service.command stop`) or block the port with the Mac's firewall.
+
 ## Security
 
 The connection is TLS-encrypted and both sides must prove they know the
 pairing code. Anyone with the code and network access can control the Mac,
 so keep it private. Delete `~/.macbridge` on the Mac to get a new code.
+
+The pairing code is stored in plain text in `~/.macbridge` on both machines.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
