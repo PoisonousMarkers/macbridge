@@ -217,8 +217,10 @@ def display_id(mon):
 
 def display_modes(did):
     """The resolutions a display offers, largest first, as (width, height,
-    sharp, mode). Where the display has sharp (HiDPI) modes only those are
-    listed, as in the Mac's own Displays settings."""
+    sharp, mode). Only the ones the Mac's own Displays settings offers: where
+    the display has sharp (HiDPI) modes only those, and one per width (the
+    full-height one; the shorter twin just leaves the notch strip unused).
+    The resolution in use is always in the list."""
     key = getattr(Quartz, "kCGDisplayShowDuplicateLowResolutionModes", None)
     modes = Quartz.CGDisplayCopyAllDisplayModes(did, {key: True} if key else None) or []
     best = {}
@@ -233,7 +235,20 @@ def display_modes(did):
     found = [(w, h, rank[0], mode) for (w, h), (rank, mode) in best.items()]
     if any(sharp for _, _, sharp, _ in found):
         found = [entry for entry in found if entry[2]]
-    return sorted(found, key=lambda entry: (-entry[0], -entry[1]))[:12]
+    return common_modes(found, Quartz.CGDisplayCopyDisplayMode(did))[:8]
+
+
+def common_modes(found, now=None):
+    """One (width, height, sharp, mode) per width, largest first, keeping the
+    resolution in use even if it is not the usual one for its width."""
+    current = ((Quartz.CGDisplayModeGetWidth(now), Quartz.CGDisplayModeGetHeight(now))
+               if now is not None else None)
+    found = sorted(found, key=lambda entry: (-entry[0], -entry[1]))
+    tallest = {}
+    for entry in found:
+        tallest.setdefault(entry[0], entry)
+    return [entry for entry in found
+            if tallest[entry[0]] is entry or (entry[0], entry[1]) == current]
 
 
 def set_display_mode(did, mode):

@@ -92,7 +92,10 @@ def open_second_window(host, port, beside, size):
     the window `beside`. Returns the process."""
     command = [sys.executable, str(Path(__file__).resolve()), host, "--port", str(port),
                "--extra", "--beside", str(int(beside or 0)), "--size", f"{size[0]}x{size[1]}"]
-    return subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    # All three given: started without a console (from the launcher) there are
+    # no handles to pass on, and Windows refuses to start the process otherwise.
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
 
 
 def connect(host, port, code, extra=False):
@@ -508,6 +511,10 @@ class TitleBarHook:
         except Exception:
             pass
         return self.u.CallWindowProcW(self.procs.get(hwnd), hwnd, msg, wparam, lparam)
+
+
+# Standard display sizes offered next to the Mac's own resolutions.
+COMMON_SIZES = ((2560, 1440), (1920, 1080), (1600, 900), (1280, 720))
 
 
 class Dock:
@@ -1187,17 +1194,28 @@ class Chrome:
         modes = info.get("modes") or []
         if modes or info.get("can_virtual"):
             rows.append(("head", "Mac resolution", None, False, ""))
+            matched = None
             if virtual and virtual.get("mirror"):
-                rows.append(("row", f"Matched: {virtual.get('w')} \u00d7 {virtual.get('h')}",
-                             None, True, ""))
-                rows.append(("row", f"Match this window again ({size})", "menu:match", False, ""))
+                matched = (virtual.get("w"), virtual.get("h"))
                 rows.append(("row", "Back to the Mac's own screen", "menu:virtual_off", False, ""))
                 modes = []
-            elif info.get("can_virtual") and not virtual:
-                rows.append(("row", f"Match this window ({size})", "menu:match", False, ""))
             for i, mode in enumerate(modes):
                 rows.append(("row", f"{mode.get('w')} \u00d7 {mode.get('h')}", f"menu:mode:{i}",
                              i == info.get("mode"), ""))
+            if info.get("can_virtual") and (matched or not virtual):
+                # Standard sizes the Mac's own panel does not have, and this
+                # window's size: the Mac gets a virtual display of that size.
+                own = {(mode.get("w"), mode.get("h")) for mode in modes}
+                for w, h in COMMON_SIZES:
+                    if (w, h) not in own:
+                        rows.append(("row", f"{w} \u00d7 {h}", f"menu:size:{w}x{h}",
+                                     (w, h) == matched, ""))
+                mine = (self.view_size[0] & ~1, self.view_size[1] & ~1)
+                listed = matched in COMMON_SIZES
+                rows.append(("row", f"Match this window ({size})", "menu:match",
+                             bool(matched) and not listed and matched == mine, ""))
+                if matched and not listed and matched != mine:
+                    rows.append(("note", f"Now {matched[0]} \u00d7 {matched[1]}", None, False, ""))
         rows.append(("head", "Files", None, False, ""))
         rows.append(("row", "Get the files copied on the Mac", "menu:fetch", False, ""))
         rows.append(("note", "Drop files on this window to send them to the Mac", None, False, ""))
@@ -1222,7 +1240,7 @@ class Chrome:
         box.topright = (area.right - int(8 * s), area.y + int(8 * s))
         box.clamp_ip(area)
         layer = pygame.Surface(box.size, pygame.SRCALPHA)
-        pygame.draw.rect(layer, (34, 34, 37, 250), layer.get_rect(), border_radius=int(10 * s))
+        pygame.draw.rect(layer, (34, 34, 37, 255), layer.get_rect(), border_radius=int(10 * s))
         pygame.draw.rect(layer, (70, 70, 76), layer.get_rect(), 1, border_radius=int(10 * s))
         self.menu_rect, self.menu_rows = box, []
         y = pad // 2
@@ -1408,13 +1426,15 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     child_ended = []  # processes that have finished, from their watcher threads
 
     def start_child():
-        nonlocal child, child_since
+        nonlocal child, child_since, child_want
         child_since = time.time()
         try:
             child = open_second_window(host, port, pygame.display.get_wm_info().get("window"),
                                        child_want)
-        except OSError:
-            child = None
+        except OSError as e:
+            child, child_want, child_want_failed = None, None, str(e)
+            send({"t": "set", "virtual": 0})  # no window for it: take the display away again
+            chrome.say(f"Could not open the second window ({child_want_failed})", 5.0)
             return
 
         def wait(proc=child):
@@ -1700,13 +1720,16 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         elif action == "menu:fetch":
             chrome.menu = False
             send({"t": "fetch"})
-        elif action in ("menu:match", "menu:extend"):
+        elif action in ("menu:match", "menu:extend") or action.startswith("menu:size:"):
             chrome.menu = False
             area = area_rect()
+            wanted = area.size
+            if action.startswith("menu:size:"):
+                wanted = tuple(int(n) for n in action[10:].split("x"))
             if action == "menu:extend" and not extra:
                 child_want, child_tries = area.size, 0
-            send({"t": "set", "virtual": {"w": area.w, "h": area.h,
-                                          "mirror": int(action == "menu:match")}})
+            send({"t": "set", "virtual": {"w": wanted[0], "h": wanted[1],
+                                          "mirror": int(action != "menu:extend")}})
             chrome.say("Opening a second display\u2026" if child_want else
                        "Changing the Mac's display\u2026", 4.0)
         elif action == "menu:virtual_off":
