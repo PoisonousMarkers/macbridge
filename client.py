@@ -20,6 +20,7 @@ import secrets
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -83,7 +84,18 @@ def key_name(key):
     return None
 
 
-def connect(host, port, code):
+ENDED = {"lost": False}  # how the last run() ended, for a second window's exit code
+
+
+def open_second_window(host, port, beside, size):
+    """Start another viewer that shows the Mac's added display, placed against
+    the window `beside`. Returns the process."""
+    command = [sys.executable, str(Path(__file__).resolve()), host, "--port", str(port),
+               "--extra", "--beside", str(int(beside or 0)), "--size", f"{size[0]}x{size[1]}"]
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL)
+
+
+def connect(host, port, code, extra=False):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE  # trust comes from the pairing code below
@@ -95,7 +107,7 @@ def connect(host, port, code):
     if kind != MSG_JSON or hello.get("t") != "hello":
         raise ConnectionError("not a MacBridge agent")
     nonce = secrets.token_hex(16)
-    send_json(sock, {"t": "auth", "nonce": nonce,
+    send_json(sock, {"t": "auth", "nonce": nonce, "extra": int(extra),
                      "mac": auth_mac(code, "c", hello["nonce"], cert_der)})
     kind, reply = recv_msg(sock)
     if kind != MSG_JSON or reply.get("t") != "ok":
@@ -388,6 +400,7 @@ class TitleBarHook:
         self.aspect = 0.0    # picture width / height to hold while resizing; 0 = free
         self.chrome_h = 0    # height of our own bars, which sit outside the picture
         self.procs = {}      # window handle -> its original window procedure
+        self.dock = None     # second window: keeps it attached to the main one
         u = self.u = ctypes.windll.user32
         result = ctypes.c_ssize_t
         args = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
@@ -451,6 +464,11 @@ class TitleBarHook:
 
     def proc(self, hwnd, msg, wparam, lparam):
         try:
+            if self.dock is not None and msg in (0x0216, 0x0231, 0x0232):
+                if msg == 0x0216:  # WM_MOVING: the window is being dragged
+                    self.dock.moving(ctypes.cast(lparam, ctypes.POINTER(self.wintypes.RECT))[0])
+                    return 1
+                self.dock.dragging = msg == 0x0231  # between the start and end of a drag
             if self.enabled and msg == self.WM_NCCALCSIZE and wparam:
                 # Default frame on the sides and bottom (so edge resizing is
                 # native), nothing at the top: the picture area reaches the top.
@@ -490,6 +508,131 @@ class TitleBarHook:
         except Exception:
             pass
         return self.u.CallWindowProcW(self.procs.get(hwnd), hwnd, msg, wparam, lparam)
+
+
+class Dock:
+    """Windows only, second window: attaches to an edge of the main window when
+    it is dragged close, then moves with it. Dragged away, it is free again."""
+
+    def __init__(self, own, other, reach, on_gone):
+        from ctypes import wintypes
+        self.wintypes = wintypes
+        self.u = ctypes.windll.user32
+        self.u.MonitorFromRect.restype = ctypes.c_void_p
+        self.own, self.other = wintypes.HWND(own), wintypes.HWND(other)
+        self.reach = reach      # how close, in pixels, an edge has to come to attach
+        self.side = None        # "right", "left", "below" or "above" the main window
+        self.offset = 0         # how far along that edge
+        self.dragging = False   # the user is moving or resizing this window
+        self.paused = False     # full screen
+        self.gone = False       # the main window has closed
+        self.on_gone = on_gone
+
+    def frame(self, hwnd):
+        """The window as drawn: [left, top, right, bottom]. Windows reports a
+        wider rectangle that includes an invisible resize border."""
+        r = self.wintypes.RECT()
+        try:
+            failed = ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r),
+                                                                 ctypes.sizeof(r))
+        except (OSError, AttributeError):
+            failed = True
+        if failed:
+            self.u.GetWindowRect(hwnd, ctypes.byref(r))
+        return [r.left, r.top, r.right, r.bottom]
+
+    def own_rect(self):
+        """This window's reported rectangle and its invisible border widths."""
+        r = self.wintypes.RECT()
+        self.u.GetWindowRect(self.own, ctypes.byref(r))
+        f = self.frame(self.own)
+        return r, (f[0] - r.left, f[1] - r.top, r.right - f[2], r.bottom - f[3])
+
+    def moving(self, r):
+        """Adjust the rectangle Windows proposes during a drag so the window
+        catches on the main window's edges."""
+        _, (bl, bt, br, bb) = self.own_rect()
+        v = [r.left + bl, r.top + bt, r.right - br, r.bottom - bb]
+        o, reach = self.frame(self.other), self.reach
+        beside = v[1] < o[3] and v[3] > o[1]
+        stacked = v[0] < o[2] and v[2] > o[0]
+        side, dx, dy = None, 0, 0
+        if beside and abs(v[0] - o[2]) <= reach:
+            side, dx = "right", o[2] - v[0]
+        elif beside and abs(v[2] - o[0]) <= reach:
+            side, dx = "left", o[0] - v[2]
+        elif stacked and abs(v[1] - o[3]) <= reach:
+            side, dy = "below", o[3] - v[1]
+        elif stacked and abs(v[3] - o[1]) <= reach:
+            side, dy = "above", o[1] - v[3]
+        if side in ("right", "left"):  # line up the tops or the bottoms too
+            if abs(v[1] - o[1]) <= reach:
+                dy = o[1] - v[1]
+            elif abs(v[3] - o[3]) <= reach:
+                dy = o[3] - v[3]
+            self.offset = v[1] + dy - o[1]
+        elif side:
+            if abs(v[0] - o[0]) <= reach:
+                dx = o[0] - v[0]
+            elif abs(v[2] - o[2]) <= reach:
+                dx = o[2] - v[2]
+            self.offset = v[0] + dx - o[0]
+        self.side = side
+        r.left, r.right, r.top, r.bottom = r.left + dx, r.right + dx, r.top + dy, r.bottom + dy
+
+    def place(self):
+        """Put this window where its attachment says, if it is not there."""
+        if not self.side:
+            return
+        r, (bl, bt, br, bb) = self.own_rect()
+        w, h = r.right - r.left - bl - br, r.bottom - r.top - bt - bb
+        o = self.frame(self.other)
+        x, y = {"right": (o[2], o[1] + self.offset), "left": (o[0] - w, o[1] + self.offset),
+                "below": (o[0] + self.offset, o[3]), "above": (o[0] + self.offset, o[1] - h)}[self.side]
+        if (x - bl, y - bt) == (r.left, r.top):
+            return
+        spot = self.wintypes.RECT(x, y, x + w, y + h)
+        if not self.u.MonitorFromRect(ctypes.byref(spot), 0):
+            return  # that would be off every monitor (the main window is full screen)
+        self.u.SetWindowPos(self.own, None, x - bl, y - bt, 0, 0, 0x0001 | 0x0004 | 0x0010)
+
+    def attach(self):
+        """At the start: against the main window's right edge, or its left if
+        there is no room on the right; free if neither fits."""
+        r, (bl, _, br, _) = self.own_rect()
+        w = r.right - r.left - bl - br
+        o = self.frame(self.other)
+        left, width = self.u.GetSystemMetrics(76), self.u.GetSystemMetrics(78)  # all monitors
+        self.offset = 0
+        self.side = ("right" if o[2] + w <= left + width else
+                     "left" if o[0] - w >= left else None)
+        self.place()
+
+    def watch(self):
+        """Runs in its own thread: follows the main window as it moves, is
+        minimised, restored or brought to the front, and notices when it closes."""
+        minimised = front = False
+        while not self.gone:
+            time.sleep(0.008)
+            try:
+                if not self.u.IsWindow(self.other):
+                    self.gone = True
+                    self.on_gone()
+                    return
+                small = bool(self.u.IsIconic(self.other))
+                if small != minimised:
+                    minimised = small
+                    self.u.ShowWindowAsync(self.own, 6 if small else 9)
+                if (small or self.paused or self.dragging or not self.side
+                        or self.u.IsZoomed(self.own) or self.u.IsIconic(self.own)):
+                    continue
+                self.place()
+                ahead = self.u.GetForegroundWindow() == self.other.value
+                if ahead and not front:  # come forward with the main window, just behind it
+                    self.u.SetWindowPos(self.own, self.other, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+                front = ahead
+            except Exception:
+                pass
 
 
 class Speaker:
@@ -614,6 +757,11 @@ class Chrome:
         self.mic = False      # the PC's microphone is going to the Mac
         self.sound_ok = self.mic_ok = False  # this PC can play / record
         self.view_size = (0, 0)  # the picture area, for "match this window"
+        self.extra = False    # this is the second window, showing the added display
+        self.pill = False     # full screen: the control strip is wanted
+        self.pill_rect = pygame.Rect(0, 0, 0, 0)
+        self.pill_w = int(380 * scale)  # how wide a stretch of the top edge calls it
+        self.pill_buttons = []
         self.toast = None
         self.toast_until = 0.0
         self.help = False
@@ -679,7 +827,7 @@ class Chrome:
 
     def button_at(self, pos):
         menu = self.menu_rows if self.menu else []
-        for rect, action in menu + self.title_buttons + self.buttons:
+        for rect, action in menu + self.pill_buttons + self.title_buttons + self.buttons:
             if rect.collidepoint(pos):
                 return action
         return None
@@ -958,9 +1106,58 @@ class Chrome:
             layer.set_alpha(int(255 * shown))
             screen.blit(layer, box)
 
+    def draw_pill(self, screen):
+        """Full screen has no bars, so a small strip drops from the top centre
+        when the pointer touches the edge there: the way out, and the options."""
+        shown = self.glide("pill", 1.0 if self.pill else 0.0, 16.0, start=0.0)
+        self.pill_buttons = []
+        if shown <= 0:
+            return
+        s = self.scale
+        glyph, inner, gap = int(16 * s), int(11 * s), int(4 * s)
+        tall = int(32 * s)
+        items = [("full", "Exit full screen", "full"), ("sliders", "Options", "menu"),
+                 ("help", "Shortcuts", "help")]
+        sized = []
+        for picture, label, action in items:
+            words = self.text(self.font, label, BAR_FG)
+            sized.append((picture, words, action, glyph + words.get_width() + 2 * inner + int(7 * s)))
+        width = sum(w for *_, w in sized) + gap * (len(sized) + 1)
+        box = pygame.Rect(0, 0, width, tall + 2 * gap)
+        box.midtop = (screen.get_width() // 2, int(8 * s) - int((1 - shown) * (tall + 16 * s)))
+        layer = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(layer, (34, 34, 37, 245), layer.get_rect(), border_radius=box.h // 2)
+        pygame.draw.rect(layer, (74, 74, 80), layer.get_rect(), 1, border_radius=box.h // 2)
+        x = gap
+        for picture, words, action, w in sized:
+            rect = pygame.Rect(x, gap, w, tall)
+            glow = self.glide("hover:pill:" + action, 1.0 if self.hover == action else 0.0, 18.0)
+            if glow > 0:
+                pygame.draw.rect(layer, (255, 255, 255, int(28 * glow)), rect, border_radius=tall // 2)
+            image = self.icon(picture, glyph, BAR_FG)
+            layer.blit(image, image.get_rect(midleft=(rect.x + inner, rect.centery)))
+            layer.blit(words, words.get_rect(midleft=(rect.x + inner + glyph + int(7 * s), rect.centery)))
+            self.pill_buttons.append((rect.move(box.topleft), action))
+            x += w + gap
+        layer.set_alpha(int(255 * shown))
+        screen.blit(layer, box)
+        self.pill_rect = box.inflate(int(24 * s), int(24 * s))  # forgiving edges
+        self.pill_w = max(box.w, int(380 * s))
+
     def menu_items(self):
         """Rows of the options menu: (kind, label, action, ticked, hint)."""
         info = self.info
+        if self.extra:
+            virtual = info.get("virtual") or {}
+            mine = (self.view_size[0] & ~1, self.view_size[1] & ~1)
+            fits = (virtual.get("w"), virtual.get("h")) == mine
+            return [("head", "This display", None, False, ""),
+                    ("row", f"Fit it to this window ({mine[0]} \u00d7 {mine[1]})",
+                     None if fits else "menu:extend", fits, ""),
+                    ("row", "Remove this display", "menu:virtual_off", False, ""),
+                    ("head", "Files", None, False, ""),
+                    ("row", "Get the files copied on the Mac", "menu:fetch", False, ""),
+                    ("note", "Drop files on this window to send them to the Mac", None, False, "")]
         rows = [("head", "Sound", None, False, "")]
         sound_hint = ("" if self.sound_ok and info.get("audio") else
                       "needs the sounddevice package" if not self.sound_ok else "not available")
@@ -979,13 +1176,14 @@ class Chrome:
         extra = bool(virtual) and not virtual.get("mirror")
         if len(displays) > 1 or extra or (info.get("can_virtual") and not virtual):
             rows.append(("head", "Display", None, False, ""))
-            for d in displays if len(displays) > 1 else []:
+            for d in displays if len(displays) > 1 and not extra else []:
                 rows.append(("row", f"{d.get('name')}  {d.get('w')} \u00d7 {d.get('h')}",
                              f"menu:display:{d.get('i')}", d.get("i") == info.get("display"), ""))
             if extra:
-                rows.append(("row", "Remove the added display", "menu:virtual_off", False, ""))
+                rows.append(("row", "Close the second display", "menu:virtual_off", False, ""))
             elif info.get("can_virtual") and not virtual:
-                rows.append(("row", f"Add a display this size ({size})", "menu:extend", False, ""))
+                rows.append(("row", f"Add a display in a second window ({size})",
+                             "menu:extend", False, ""))
         modes = info.get("modes") or []
         if modes or info.get("can_virtual"):
             rows.append(("head", "Mac resolution", None, False, ""))
@@ -1134,7 +1332,12 @@ class Chrome:
         screen.blit(dim, (area.x, area.y + int((1 - shown) * self.pad)))
 
 
-def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect=None):
+def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect=None,
+        port=PORT, extra=None):
+    """Show the Mac until the window closes. `extra` makes this the second
+    window, for the Mac's added display: {"beside": main window handle,
+    "size": (w, h) of the picture}."""
+    ENDED["lost"] = False
     try:  # crisp pixels on scaled Windows displays
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -1151,6 +1354,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         except Exception:
             hook = None  # keep the ordinary Windows title bar
     chrome = Chrome(host, hook is not None)
+    chrome.extra = extra is not None
     try:
         pygame.display.set_icon(pygame.image.load(str(Path(__file__).with_name("macbridge.png"))))
     except (pygame.error, OSError):
@@ -1166,14 +1370,25 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     desk = work_area()
     start_w = min(int(desk.h * 0.78 * 1.54), int(desk.w * 0.9))
     windowed = (start_w, int(start_w / 1.54) + chrome.title_h + (chrome.bar_h if show_bar else 0))
+    if extra and extra.get("size"):  # the same picture size as the display it shows
+        w, h = extra["size"]
+        windowed = (min(w, desk.w), min(h, desk.h - 80) + chrome.title_h
+                    + (chrome.bar_h if show_bar else 0))
     screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
-    pygame.display.set_caption(f"MacBridge – {host}")
+    pygame.display.set_caption(f"MacBridge – {host}" + (" – second display" if extra else ""))
     if hook:
         hook.height = chrome.title_h
         hook.grip = max(int(6 * chrome.scale), 4)
         hook.attach()
         hook.resize(*windowed, center=True)  # the inner size changed with the frame
         screen = pygame.display.get_surface()
+    dock = None
+    if hook and extra and extra.get("beside"):
+        dock = Dock(pygame.display.get_wm_info().get("window"), extra["beside"],
+                    int(18 * chrome.scale), wake)
+        dock.attach()
+        hook.dock = dock
+        threading.Thread(target=dock.watch, daemon=True).start()
     pygame.key.set_repeat(400, 35)  # the Mac does not auto-repeat injected keys
     grab = True
     set_grab(grab)
@@ -1185,7 +1400,34 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     send_lock = threading.Lock()  # the heartbeat thread writes too
     chrome.sound_ok = chrome.mic_ok = sounddevice is not None
-    want_sound = bool(settings.get("sound", True))
+    want_sound = bool(settings.get("sound", True)) and not extra
+    child = None      # the second window's process
+    child_want = None  # picture size of the second display, while one is wanted
+    child_since = 0.0
+    child_tries = 0
+    child_ended = []  # processes that have finished, from their watcher threads
+
+    def start_child():
+        nonlocal child, child_since
+        child_since = time.time()
+        try:
+            child = open_second_window(host, port, pygame.display.get_wm_info().get("window"),
+                                       child_want)
+        except OSError:
+            child = None
+            return
+
+        def wait(proc=child):
+            proc.wait()
+            child_ended.append(proc)
+            wake()
+        threading.Thread(target=wait, daemon=True).start()
+
+    def stop_child():
+        nonlocal child
+        if child is not None and child.poll() is None:
+            child.terminate()
+        child = None
     transfers = 0    # number of the last file sent to the Mac
 
     def save_settings():
@@ -1289,7 +1531,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     image = scaled = None
     fullscreen = False
-    fitted = False
+    fitted = extra is not None  # a second window already has its display's shape
     host_down = host_tap = False
     held = set()
     pressed = set()  # mouse buttons whose press went to the Mac
@@ -1322,7 +1564,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     def send_view():
         area = area_rect()
         send({"t": "view", "w": area.w, "h": area.h, "regions": 1,
-              "video": int(decoder is not None), "audio": int(sounddevice is not None), "hb": 1})
+              "video": int(decoder is not None),
+              "audio": int(sounddevice is not None and not extra), "hb": 1})
 
     send_view()
 
@@ -1342,6 +1585,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     def in_chrome(pos):
         top, bottom = edges()
         if chrome.menu and chrome.menu_rect.collidepoint(pos):
+            return True
+        if fullscreen and chrome.pill and chrome.pill_rect.collidepoint(pos):
             return True
         return pos[1] < top or pos[1] >= screen.get_height() - bottom
 
@@ -1364,6 +1609,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     def toggle_fullscreen():
         nonlocal fullscreen, windowed, screen, scaled
         fullscreen = not fullscreen
+        if dock:
+            dock.paused = fullscreen
+        chrome.pill = False
+        chrome.pill_buttons = []
         # Whatever was held when the window changes would never be let go.
         send({"t": "relall"})
         held.clear()
@@ -1395,7 +1644,8 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
             else:
                 set_window(windowed, pygame.RESIZABLE)
         if fullscreen:
-            chrome.say("Full screen  \u00b7  Right Ctrl + F to leave  \u00b7  tap Right Ctrl for help", 3.5)
+            chrome.say("Full screen  \u00b7  touch the top centre of the screen for controls"
+                       "  \u00b7  Right Ctrl + F leaves", 4.5)
 
     def toggle_grab():
         nonlocal grab
@@ -1421,6 +1671,7 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         scaled = None
 
     def do(action):
+        nonlocal child_want, child_tries
         nonlocal running
         if action == "full":
             toggle_fullscreen()
@@ -1452,11 +1703,15 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         elif action in ("menu:match", "menu:extend"):
             chrome.menu = False
             area = area_rect()
+            if action == "menu:extend" and not extra:
+                child_want, child_tries = area.size, 0
             send({"t": "set", "virtual": {"w": area.w, "h": area.h,
                                           "mirror": int(action == "menu:match")}})
-            chrome.say("Changing the Mac's display\u2026", 4.0)
+            chrome.say("Opening a second display\u2026" if child_want else
+                       "Changing the Mac's display\u2026", 4.0)
         elif action == "menu:virtual_off":
             chrome.menu = False
+            child_want = None
             send({"t": "set", "virtual": 0})
         elif action.startswith("menu:display:"):
             send({"t": "set", "display": int(action.rsplit(":", 1)[1])})
@@ -1494,7 +1749,10 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if bottom:
             chrome.draw_bar(screen, grab)
         chrome.draw_menu(screen, area)
-        chrome.draw_toast(screen, area)
+        if fullscreen:
+            chrome.draw_pill(screen)
+        below = chrome.pill_rect.h if fullscreen and chrome.pill else 0  # not under the strip
+        chrome.draw_toast(screen, area.move(0, below))
         chrome.draw_help(screen, area)
         if top:
             chrome.draw_title(screen, pygame.key.get_focused(), show_bar)
@@ -1509,8 +1767,11 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     while running:
         motion = None
         dirty = False
+        if dock and dock.gone:
+            break  # the main window closed
         if rx.dead and not lost:
             if reconnect is None:
+                ENDED["lost"] = True
                 break
             # Keep the window, show what happened and try to get back, for as
             # long as it takes (a restart, a network change). Only if several
@@ -1582,6 +1843,13 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
                     send_files([e.file])
                     dirty = True
             elif e.type == pygame.MOUSEMOTION:
+                if fullscreen and not pressed:
+                    # The strip comes when the pointer touches the top edge near
+                    # the middle, and stays while the pointer is on it.
+                    at_edge = e.pos[1] <= 1 and abs(e.pos[0] - screen.get_width() // 2) <= chrome.pill_w // 2
+                    wanted = at_edge or (chrome.pill and chrome.pill_rect.collidepoint(e.pos))
+                    if wanted != chrome.pill:
+                        chrome.pill, dirty = wanted, True
                 outside = in_chrome(e.pos) and not pressed
                 over = chrome.button_at(e.pos) if outside else None
                 if over != chrome.hover:
@@ -1698,11 +1966,43 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         if news is not None:
             first_info = not chrome.info
             chrome.info, dirty = news, True
+            added = news.get("virtual") or None
+            if added and added.get("mirror"):
+                added = None
+            if child_want and added:
+                child_want = (added.get("w"), added.get("h"))
+                if child is None:
+                    start_child()
+            elif child_want and first_info and not news.get("virtual"):
+                # Back after a lost connection: the Mac dropped the display.
+                send({"t": "set", "virtual": {"w": child_want[0], "h": child_want[1], "mirror": 0}})
+            elif not added:
+                stop_child()
             if not news.get("audio"):
                 chrome.sound = False
             elif first_info and want_sound and chrome.sound_ok:
                 set_sound(True)
+        while child_ended:
+            finished = child_ended.pop()
+            if finished is not child:
+                continue
+            child = None
+            if finished.returncode == 0:  # its window was closed: the display goes too
+                child_want = None
+                send({"t": "set", "virtual": 0})
+            elif child_want and not lost and (chrome.info.get("virtual") or {}).get("mirror") == 0:
+                # It lost its connection or failed: open it again, a few times.
+                child_tries = child_tries + 1 if time.time() - child_since < 10 else 0
+                if child_tries < 3:
+                    start_child()
+                else:
+                    child_want = None
+                    send({"t": "set", "virtual": 0})
+                    chrome.say("The second window could not connect", 4.0)
+            dirty = True
         for what, name in notes:
+            if what == "note":
+                child_want = None  # the Mac could not make the display
             chrome.say({"note": name,
                         "saved": f"Saved {name} to Downloads",
                         "sent": f"{name} is in the Mac's Downloads",
@@ -1801,11 +2101,14 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
     microphone.stop()
     speaker.stop()
     inbox.close()
-    for extra in fresh + [sock]:
+    for link in fresh + [sock]:
         try:
-            extra.close()
+            link.close()
         except (OSError, AttributeError):
             pass
+    stop_child()
+    if dock:
+        dock.gone = True
     pygame.quit()
     return frames
 
@@ -1846,9 +2149,23 @@ def main():
     ap.add_argument("--no-video", dest="video", action="store_false",
                     help="ask for JPEG instead of H.264 video")
     ap.add_argument("--quit-after", type=float, help=argparse.SUPPRESS)
+    # The second window, started by the first one for the Mac's added display.
+    ap.add_argument("--extra", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--beside", type=int, default=0, help=argparse.SUPPRESS)
+    ap.add_argument("--size", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    if args.extra:
+        try:
+            size = tuple(int(n) for n in args.size.split("x")) if args.size else None
+            sock = connect(args.host, args.port, args.code or saved["code"], extra=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            sys.exit(3)
+        run(sock, args.quit_after, False, args.video, args.host, None, args.port,
+            {"beside": args.beside, "size": size})
+        sock.close()
+        sys.exit(3 if ENDED["lost"] else 0)
     host = args.host or saved.get("host") or input("Mac address: ").strip()
     code = args.code or (saved.get("code") if host == saved.get("host") else None) \
         or input("Pairing code: ").strip()
@@ -1866,7 +2183,7 @@ def main():
     if args.video and av is None:
         print("Video decoding is not installed (pip install av numpy); using JPEG.")
     frames = run(sock, args.quit_after, args.clipboard, args.video, host,
-                 None if args.quit_after else lambda: connect(host, args.port, code))
+                 None if args.quit_after else lambda: connect(host, args.port, code), args.port)
     sock.close()
     if args.quit_after:
         print(f"frames shown: {frames}")

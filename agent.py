@@ -853,7 +853,11 @@ class Session:
         self.can_audio = False     # viewer can play sound
         self.audio = False         # viewer wants sound now
         self.sounding = False      # the helper in use was started with sound
-        self.virtual = None        # (process, width, height, mirror) of the added display
+        self.no_sound = False      # capture with sound would not start for this viewer
+        self.virtual = None        # (process, width, height, mirror, number) of the added display
+        self.owner = None          # second window: the main window's session
+        self.extras = []           # main window: the sessions of its second windows
+        self.switching = False     # the displays are being changed: capture waits
         self.mic = None            # MicOut, made when the first microphone sound arrives
         self.inbox = FileInbox(Path.home() / "Downloads")
         self.outgoing = 0          # number of the last file transfer sent
@@ -943,12 +947,19 @@ class Session:
         """What the viewer's options menu needs to know about this Mac."""
         out = {"t": "info", "display": self.mon_index, "displays": [], "modes": [], "mode": -1,
                "audio": bool(HELPER_AUDIO and getattr(self.args, "helper", None)
-                             and getattr(self.args, "audio", True) and self.video),
+                             and getattr(self.args, "audio", True) and self.video
+                             and not self.no_sound),
                "files": 1, "mic": 0, "mic_hint": "", "virtual": 0,
                "can_virtual": int(sys.platform == "darwin" and DISPLAY_SRC.exists())}
+        if self.owner is not None:  # a second window shows the added display and nothing else
+            virtual = self.owner.virtual
+            out.update(extra=1, audio=False)
+            if virtual:
+                out["virtual"] = {"w": virtual[1], "h": virtual[2], "mirror": 0}
+            return out
         if self.virtual:
             out["virtual"] = {"w": self.virtual[1], "h": self.virtual[2],
-                              "mirror": int(self.virtual[3])}
+                              "mirror": int(self.virtual[3]), "display": self.virtual[4]}
         try:
             probe = MicOut()
             out["mic"], out["mic_hint"] = int(probe.device is not None), probe.hint()
@@ -1007,9 +1018,12 @@ class Session:
             except OSError:
                 return
 
-    def virtual_off(self):
+    def virtual_off(self, keep_windows=False):
         """Remove the added display; macOS puts the others back as they were."""
         virtual, self.virtual = self.virtual, None
+        if not keep_windows:
+            for extra in list(self.extras):
+                extra.kick("its display was removed")
         if not virtual:
             return False
         proc = virtual[0]
@@ -1022,8 +1036,9 @@ class Session:
 
     def virtual_on(self, width, height, mirror):
         """Give the Mac a display of this size. With mirror, its other displays
-        show the same picture, so the whole desktop takes the size."""
-        self.virtual_off()
+        show the same picture, so the whole desktop takes the size; without, it
+        is an extra display that a second viewer window shows."""
+        self.virtual_off(keep_windows=not mirror)
         helper = display_helper()
         if not helper:
             return "The Mac could not build its display helper"
@@ -1032,7 +1047,7 @@ class Session:
         sharp = width * 2 <= 3840 and height * 2 <= 2160  # room to draw at Retina sharpness
         proc = subprocess.Popen(
             [str(helper), "--width", str(width), "--height", str(height),
-             "--hidpi", str(int(sharp)), "--mirror", str(int(mirror))],
+             "--hidpi", str(int(sharp)), "--mirror", str(int(bool(mirror)))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         line = proc.stdout.readline()  # "id N", or nothing if it gave up
         if not line.startswith(b"id "):
@@ -1040,36 +1055,66 @@ class Session:
             print(f"  virtual display not made: {why}")
             proc.kill()
             return f"The Mac would not add a display ({why})"
-        self.virtual = (proc, width, height, bool(mirror))
         time.sleep(1.5)  # let macOS rearrange the desktop
-        self.mon_index = 1
+        number = 1
         try:
             bounds = Quartz.CGDisplayBounds(int(line.split()[1]))
             with (getattr(mss, "MSS", None) or mss.mss)() as sct:
-                for number, mon in enumerate(sct.monitors[1:], 1):
+                for index, mon in enumerate(sct.monitors[1:], 1):
                     if (mon["left"], mon["top"]) == (int(bounds.origin.x), int(bounds.origin.y)):
-                        self.mon_index = number
+                        number = index
         except Exception as e:
             print(f"  could not find the new display: {e!r}")
-        print(f"  virtual display {width}x{height}" + (" (mirrored)" if mirror else ""))
+        self.virtual = (proc, width, height, bool(mirror), number)
+        if mirror:
+            self.mon_index = number
+        print(f"  virtual display {width}x{height}" + (" (mirrored)" if mirror else " (extra)"))
         return ""
+
+    def retarget(self, sessions, work):
+        """Run work() (which adds or removes a display) with these sessions'
+        capture held back, then start their capture again on the new layout."""
+        for session in sessions:
+            session.switching = True
+            session.epoch += 1
+        try:
+            return work()
+        finally:
+            virtual = self.virtual
+            for session in sessions:
+                if session.owner is not None and virtual:
+                    session.mon_index = virtual[4]
+                session.force = True
+                session.switching = False
 
     def change(self, m):
         """Apply {"t": "set", ...} from the viewer's options menu."""
+        if self.owner is not None:
+            # A second window may only resize or remove its own display; the
+            # main window's session owns it.
+            if "virtual" in m:
+                wanted = dict(m["virtual"], mirror=0) if m["virtual"] else 0
+                self.owner.change({"t": "set", "virtual": wanted})
+            self.tell(self.info())
+            return
         try:
             if "virtual" in m:
                 wanted = m["virtual"]
-                problem = ""
-                if wanted:
-                    problem = self.virtual_on(wanted.get("w", 1920), wanted.get("h", 1080),
-                                              wanted.get("mirror", 1))
-                elif self.virtual_off():
-                    time.sleep(1.5)
-                    self.mon_index = getattr(self.args, "monitor", 1)
+
+                def work():
+                    if wanted:
+                        return self.virtual_on(wanted.get("w", 1920), wanted.get("h", 1080),
+                                               wanted.get("mirror", 1))
+                    if self.virtual_off():
+                        time.sleep(1.5)
+                        self.mon_index = getattr(self.args, "monitor", 1)
+                    return ""
+
+                problem = self.retarget([self] + list(self.extras), work)
                 if problem:
                     self.tell({"t": "note", "text": problem})
-                self.force = True
-                self.epoch += 1
+                for extra in list(self.extras):
+                    extra.tell(extra.info())
             if "audio" in m:
                 self.audio = bool(m["audio"])
                 if self.audio and not self.sounding:
@@ -1278,6 +1323,8 @@ class Session:
         if not helper or not self.video:
             return
         while self.alive and self.video:
+            while self.alive and self.switching:
+                time.sleep(0.1)  # a display is being added or removed
             mon = self.monitor()
             self.inj.mon = mon
             viewport, epoch = self.viewport, self.epoch
@@ -1290,7 +1337,7 @@ class Session:
                    "--bitrate", str(int(self.args.bitrate * 1_000_000)),
                    "--origin-x", str(mon["left"]), "--origin-y", str(mon["top"])]
             self.sounding = bool(self.audio and self.can_audio and HELPER_AUDIO
-                                 and getattr(self.args, "audio", True))
+                                 and getattr(self.args, "audio", True) and not self.no_sound)
             if self.sounding:
                 cmd += ["--audio", "1"]
             try:
@@ -1302,6 +1349,7 @@ class Session:
             packets = queue.Queue()
             threading.Thread(target=self.helper_out, args=(proc, packets), daemon=True).start()
             threading.Thread(target=self.helper_err, args=(proc,), daemon=True).start()
+            begun = time.perf_counter()
             try:
                 ended = self.pump_video(proc, packets, viewport, epoch)
             finally:
@@ -1314,11 +1362,18 @@ class Session:
                     proc.wait(2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            if ended and self.alive and time.perf_counter() - begun > 8:
+                # It had been working: the Mac's displays changed under it
+                # (a display added, removed or resized). Start it again.
+                print("  video helper stopped; starting it again")
+                self.force = True
+                continue
             if ended and self.alive and self.sounding:
                 # macOS can refuse capture that includes sound even though the
-                # screen alone is allowed. Keep the video and go without sound.
+                # screen alone is allowed. Keep the video and go without sound,
+                # for this viewer only: the next connection tries sound again.
                 print("  video with sound did not start; carrying on without sound")
-                self.args.audio = False
+                self.no_sound = True
                 self.tell(self.info())
                 continue
             if ended:  # the helper stopped by itself
@@ -1417,7 +1472,7 @@ class Session:
 
     def run(self):
         threading.Thread(target=self.reader, daemon=True).start()
-        if self.args.clipboard:
+        if self.args.clipboard and self.owner is None:  # one clipboard link is enough
             threading.Thread(target=self.clip_watch, daemon=True).start()
         threading.Thread(target=self.watchdog, daemon=True).start()
         self.viewed.wait(3)  # sizes and abilities arrive in the first message
@@ -1492,7 +1547,7 @@ def authenticate(conn, code, cert_der):
         send_json(conn, {"t": "denied"})
         return False
     send_json(conn, {"t": "ok", "mac": auth_mac(code, "s", str(m["nonce"]), cert_der)})
-    return True
+    return m
 
 
 def main():
@@ -1589,16 +1644,35 @@ def main():
                 return
             conn.settimeout(None)
             session = Session(conn, args)
-            with slot:
-                old, current[0] = current[0], session
-            if old is not None:
-                old.kick("another viewer connected")
-                old.done.wait(5)
-            print(f"  viewer connected from {addr[0]}", flush=True)
-            session.run()
-            with slot:
-                if current[0] is session:
-                    current[0] = None
+            main_session = current[0]
+            if ok.get("extra"):
+                # A second window of the viewer that is already connected: it
+                # shows the added display and does not take over.
+                if (main_session is None or not main_session.alive
+                        or not main_session.virtual or main_session.virtual[3]):
+                    conn.close()
+                    return
+                session.owner = main_session
+                session.mon_index = main_session.virtual[4]
+                session.no_sound = True
+                main_session.extras.append(session)
+                print(f"  second window connected from {addr[0]}", flush=True)
+                try:
+                    session.run()
+                finally:
+                    if session in main_session.extras:
+                        main_session.extras.remove(session)
+            else:
+                with slot:
+                    old, current[0] = current[0], session
+                if old is not None:
+                    old.kick("another viewer connected")
+                    old.done.wait(5)
+                print(f"  viewer connected from {addr[0]}", flush=True)
+                session.run()
+                with slot:
+                    if current[0] is session:
+                        current[0] = None
             try:
                 conn.close()
             except OSError:

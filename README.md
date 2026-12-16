@@ -130,8 +130,14 @@ title bar, or in the bottom bar in full screen).
   Mac's own screen shows the same picture, letterboxed. "Back to the Mac's own
   screen" undoes it, and so does closing the viewer. Up to 3840 x 2160; sizes
   up to 1920 x 1080 are drawn at Retina sharpness.
-- **Add a display this size:** the same virtual display, but as an extra
-  screen beside the Mac's own. Switch between them under Display.
+- **Add a display in a second window:** the same virtual display, but as an
+  extra screen beside the Mac's own, shown in a second MacBridge window. The
+  second window opens attached to the first. Drag it away to use it on its own
+  (on another monitor, or full screen there), or drag it back near any edge of
+  the first window and it attaches again and moves with it. Its own Options
+  menu can fit the display to the window's size or remove it; closing the
+  window removes the display too. Sound, the microphone and the clipboard
+  stay with the first window.
   Both of these use a part of macOS that Apple does not document, so a future
   macOS update could stop them working; nothing else depends on them.
 - **Files:** drop files on the viewer window and they land in the Mac's
