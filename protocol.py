@@ -1,0 +1,60 @@
+"""Wire format shared by the Mac agent and the PC viewer.
+
+Every message is: 1 type byte, 4-byte big-endian length, payload.
+  J = JSON control/input message, F = one JPEG frame.
+"""
+import hashlib
+import hmac
+import json
+import struct
+
+PORT = 47800
+VERSION = 1
+MSG_JSON = b"J"
+MSG_FRAME = b"F"
+MAX_LEN = 64 * 1024 * 1024
+
+
+def send_msg(sock, kind, payload):
+    sock.sendall(kind + struct.pack(">I", len(payload)) + payload)
+
+
+def send_json(sock, obj):
+    send_msg(sock, MSG_JSON, json.dumps(obj, separators=(",", ":")).encode())
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf += chunk
+    return bytes(buf)
+
+
+def recv_msg(sock):
+    head = recv_exact(sock, 5)
+    kind = head[:1]
+    (length,) = struct.unpack(">I", head[1:])
+    if length > MAX_LEN:
+        raise ConnectionError("message too large")
+    payload = recv_exact(sock, length)
+    if kind == MSG_JSON:
+        return kind, json.loads(payload)
+    return kind, payload
+
+
+def normalize_code(code):
+    return code.replace("-", "").replace(" ", "").upper()
+
+
+def auth_mac(code, role, nonce_hex, cert_der):
+    """Proof of knowing the pairing code, bound to the TLS certificate in use.
+
+    Binding to the certificate means someone relaying the connection with
+    their own certificate cannot reuse the proof.
+    """
+    fingerprint = hashlib.sha256(cert_der).digest()
+    msg = role.encode() + bytes.fromhex(nonce_hex) + fingerprint
+    return hmac.new(normalize_code(code).encode(), msg, hashlib.sha256).hexdigest()

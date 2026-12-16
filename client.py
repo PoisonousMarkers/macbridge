@@ -1,0 +1,290 @@
+"""MacBridge viewer: run this on the PC. Shows the Mac in a window.
+
+Host key is Right Ctrl:
+  Right Ctrl + F   fullscreen on/off
+  Right Ctrl + G   capture system keys (Win, Alt+Tab) on/off
+  Right Ctrl + Q   quit
+"""
+import argparse
+import ctypes
+import io
+import json
+import os
+import secrets
+import socket
+import ssl
+import sys
+import threading
+import time
+import warnings
+from pathlib import Path
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+import pygame
+
+from protocol import (MSG_FRAME, MSG_JSON, PORT, auth_mac, recv_msg,
+                      send_json)
+
+CONFIG = Path.home() / ".macbridge" / "client.json"
+HOST_KEY = pygame.K_RCTRL
+TITLE = "MacBridge  |  Right Ctrl+F fullscreen  |  Right Ctrl+Q quit"
+
+# PC key -> Mac key. Ctrl acts as Command so Ctrl+C / Ctrl+V / Ctrl+T work
+# the way they do on Windows; the Windows key acts as Mac Control.
+KEYS = {
+    pygame.K_LCTRL: "cmd", pygame.K_LGUI: "ctrl", pygame.K_RGUI: "ctrl",
+    pygame.K_LALT: "alt", pygame.K_RALT: "alt_r",
+    pygame.K_LSHIFT: "shift", pygame.K_RSHIFT: "shift_r",
+    pygame.K_RETURN: "enter", pygame.K_KP_ENTER: "enter",
+    pygame.K_ESCAPE: "esc", pygame.K_BACKSPACE: "backspace",
+    pygame.K_TAB: "tab", pygame.K_SPACE: "space", pygame.K_DELETE: "delete",
+    pygame.K_UP: "up", pygame.K_DOWN: "down", pygame.K_LEFT: "left",
+    pygame.K_RIGHT: "right", pygame.K_HOME: "home", pygame.K_END: "end",
+    pygame.K_PAGEUP: "page_up", pygame.K_PAGEDOWN: "page_down",
+    pygame.K_CAPSLOCK: "caps_lock",
+    pygame.K_KP_PLUS: "+", pygame.K_KP_MINUS: "-", pygame.K_KP_MULTIPLY: "*",
+    pygame.K_KP_DIVIDE: "/", pygame.K_KP_PERIOD: ".",
+}
+KEYS.update({getattr(pygame, f"K_F{i}"): f"f{i}" for i in range(1, 13)})
+KEYS.update({getattr(pygame, f"K_KP{i}"): str(i) for i in range(10)})
+MODIFIERS = {"cmd", "ctrl", "alt", "alt_r", "shift", "shift_r", "caps_lock"}
+
+
+def key_name(key):
+    if key in KEYS:
+        return KEYS[key]
+    if 32 < key < 127:
+        return chr(key)
+    return None
+
+
+def connect(host, port, code):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # trust comes from the pairing code below
+    raw = socket.create_connection((host, port), timeout=10)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock = ctx.wrap_socket(raw)
+    cert_der = sock.getpeercert(binary_form=True)
+    kind, hello = recv_msg(sock)
+    if kind != MSG_JSON or hello.get("t") != "hello":
+        raise ConnectionError("not a MacBridge agent")
+    nonce = secrets.token_hex(16)
+    send_json(sock, {"t": "auth", "nonce": nonce,
+                     "mac": auth_mac(code, "c", hello["nonce"], cert_der)})
+    kind, reply = recv_msg(sock)
+    if kind != MSG_JSON or reply.get("t") != "ok":
+        raise PermissionError("wrong pairing code")
+    if reply.get("mac") != auth_mac(code, "s", nonce, cert_der):
+        raise PermissionError("agent could not prove it knows the pairing code")
+    sock.settimeout(None)
+    return sock
+
+
+class Receiver(threading.Thread):
+    """Keeps only the newest frame; the main loop acks everything received."""
+
+    def __init__(self, sock):
+        super().__init__(daemon=True)
+        self.sock = sock
+        self.lock = threading.Lock()
+        self.frame = None
+        self.unacked = 0
+        self.dead = False
+
+    def run(self):
+        try:
+            while True:
+                kind, payload = recv_msg(self.sock)
+                if kind == MSG_FRAME:
+                    with self.lock:
+                        self.frame = payload
+                        self.unacked += 1
+        except (OSError, ValueError):
+            self.dead = True
+
+    def take(self):
+        with self.lock:
+            frame, n = self.frame, self.unacked
+            self.frame, self.unacked = None, 0
+        return frame, n
+
+
+def set_grab(on):
+    """Send system keys (Win, Alt+Tab) to the Mac instead of Windows."""
+    try:
+        if hasattr(pygame.event, "set_keyboard_grab"):
+            pygame.event.set_keyboard_grab(on)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                pygame.Window.from_display_module().grab_keyboard = on
+    except Exception:
+        pass
+
+
+def fit_rect(image_size, window_size):
+    iw, ih = image_size
+    ww, wh = window_size
+    scale = min(ww / iw, wh / ih)
+    w, h = max(int(iw * scale), 1), max(int(ih * scale), 1)
+    return pygame.Rect((ww - w) // 2, (wh - h) // 2, w, h)
+
+
+def run(sock, quit_after=None):
+    try:  # crisp pixels on scaled Windows displays
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    pygame.init()
+    windowed = (1440, 900)
+    screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
+    pygame.display.set_caption(TITLE)
+    pygame.key.set_repeat(400, 35)  # the Mac does not auto-repeat injected keys
+    grab = True
+    set_grab(grab)
+
+    rx = Receiver(sock)
+    rx.start()
+
+    def send(obj):
+        try:
+            send_json(sock, obj)
+        except OSError:
+            rx.dead = True
+
+    send({"t": "view", "w": screen.get_width(), "h": screen.get_height()})
+
+    image = scaled = None
+    rect = screen.get_rect()
+    fullscreen = False
+    host_down = False
+    held = set()
+    frames = 0
+    started = time.time()
+    clock = pygame.time.Clock()
+
+    def norm(pos):
+        return ((pos[0] - rect.x) / max(rect.w - 1, 1),
+                (pos[1] - rect.y) / max(rect.h - 1, 1))
+
+    running = True
+    while running and not rx.dead:
+        motion = None
+        dirty = False
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                running = False
+            elif e.type == pygame.VIDEORESIZE or e.type == pygame.WINDOWSIZECHANGED:
+                send({"t": "view", "w": screen.get_width(), "h": screen.get_height()})
+                scaled, dirty = None, True
+            elif e.type == pygame.WINDOWFOCUSLOST:
+                send({"t": "relall"})
+                held.clear()
+                host_down = False
+            elif e.type == pygame.MOUSEMOTION:
+                motion = e.pos
+            elif e.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP):
+                if e.button in (1, 2, 3):
+                    motion = None
+                    x, y = norm(e.pos)
+                    send({"t": "b", "b": e.button, "x": x, "y": y,
+                          "d": int(e.type == pygame.MOUSEBUTTONDOWN)})
+            elif e.type == pygame.MOUSEWHEEL:
+                send({"t": "s", "dx": e.x, "dy": e.y})
+            elif e.type in (pygame.KEYDOWN, pygame.KEYUP):
+                down = e.type == pygame.KEYDOWN
+                if e.key == HOST_KEY:
+                    host_down = down
+                elif host_down:
+                    if down and e.key == pygame.K_q:
+                        running = False
+                    elif down and e.key == pygame.K_g:
+                        grab = not grab
+                        set_grab(grab)
+                    elif down and e.key == pygame.K_f:
+                        fullscreen = not fullscreen
+                        if fullscreen:
+                            windowed = screen.get_size()
+                            screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                        else:
+                            screen = pygame.display.set_mode(windowed, pygame.RESIZABLE)
+                        set_grab(grab)
+                        send({"t": "view", "w": screen.get_width(),
+                              "h": screen.get_height()})
+                        scaled, dirty = None, True
+                else:
+                    name = key_name(e.key)
+                    if name is None:
+                        continue
+                    if down and name in held and name in MODIFIERS:
+                        continue  # no auto-repeat for modifiers
+                    if down:
+                        held.add(name)
+                    else:
+                        held.discard(name)
+                    send({"t": "k", "k": name, "d": int(down)})
+        if motion is not None:
+            x, y = norm(motion)
+            send({"t": "m", "x": x, "y": y})
+
+        data, n = rx.take()
+        if data is not None:
+            try:
+                image = pygame.image.load(io.BytesIO(data), "frame.jpg").convert()
+                scaled, dirty = None, True
+                frames += 1
+            except pygame.error:
+                pass
+        if n:
+            send({"t": "a", "n": n})
+
+        if dirty and image is not None:
+            rect = fit_rect(image.get_size(), screen.get_size())
+            if scaled is None:
+                scaled = (image if rect.size == image.get_size()
+                          else pygame.transform.smoothscale(image, rect.size))
+            screen.fill((0, 0, 0))
+            screen.blit(scaled, rect)
+            pygame.display.flip()
+
+        if quit_after and time.time() - started > quit_after:
+            running = False
+        clock.tick(120)
+
+    send({"t": "relall"})
+    pygame.quit()
+    return frames
+
+
+def main():
+    ap = argparse.ArgumentParser(description="MacBridge viewer (run on the PC)")
+    ap.add_argument("host", nargs="?", help="Mac address shown by the agent")
+    ap.add_argument("--code", help="pairing code shown by the agent")
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--quit-after", type=float, help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    host = args.host or saved.get("host") or input("Mac address: ").strip()
+    code = args.code or (saved.get("code") if host == saved.get("host") else None) \
+        or input("Pairing code: ").strip()
+
+    try:
+        sock = connect(host, args.port, code)
+    except PermissionError as e:
+        sys.exit(f"Pairing failed: {e}. Run again with --code to re-enter it.")
+    except OSError as e:
+        sys.exit(f"Could not reach the agent at {host}:{args.port} ({e}).")
+
+    CONFIG.parent.mkdir(exist_ok=True)
+    CONFIG.write_text(json.dumps({"host": host, "code": code}))
+
+    frames = run(sock, args.quit_after)
+    sock.close()
+    if args.quit_after:
+        print(f"frames shown: {frames}")
+
+
+if __name__ == "__main__":
+    main()
