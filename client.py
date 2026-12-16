@@ -28,7 +28,7 @@ from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, PORT
 
 try:  # H.264 video needs PyAV and NumPy; without them the agent sends JPEG
     import av
-    import numpy  # noqa: F401  (used by av to hand over pixels)
+    import numpy
 except ImportError:
     av = None
 
@@ -185,7 +185,8 @@ class VideoDecoder:
         frame, self.pending = self.pending, None
         if frame is None:
             return None
-        pixels = frame.to_ndarray(format="bgra")
+        # Odd widths come back with padded rows; pygame needs them packed.
+        pixels = numpy.ascontiguousarray(frame.to_ndarray(format="bgra"))
         return pygame.image.frombuffer(pixels, (frame.width, frame.height), "BGRA").convert()
 
 
