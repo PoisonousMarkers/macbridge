@@ -13,6 +13,7 @@ VERSION = 1
 MSG_JSON = b"J"
 MSG_FRAME = b"F"
 MAX_LEN = 64 * 1024 * 1024
+CLIP_MAX = 1_000_000  # longest clipboard text that is synced
 
 
 def send_msg(sock, kind, payload):

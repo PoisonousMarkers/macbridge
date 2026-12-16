@@ -22,12 +22,24 @@ from PIL import Image
 from pynput.keyboard import Controller as Keyboard, Key, KeyCode
 from pynput.mouse import Button, Controller as Mouse
 
-from protocol import (MSG_FRAME, MSG_JSON, PORT, VERSION, auth_mac, recv_msg,
-                      send_json, send_msg)
+from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, PORT, VERSION, auth_mac,
+                      recv_msg, send_json, send_msg)
 
 CONFIG_DIR = Path.home() / ".macbridge"
 BUTTONS = {1: Button.left, 2: Button.middle, 3: Button.right}
 AUTH_LOCK = threading.Lock()
+CLIPBOARD_OK = sys.platform == "darwin"
+_UTF8 = {**os.environ, "LANG": "en_US.UTF-8"}
+
+
+def clip_get():
+    """Current clipboard text on the Mac ("" if it holds no text)."""
+    out = subprocess.run(["pbpaste"], capture_output=True, timeout=3, env=_UTF8)
+    return out.stdout.decode("utf-8", "replace")
+
+
+def clip_set(text):
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=3, env=_UTF8)
 
 
 def load_code():
@@ -146,6 +158,9 @@ class Session:
         self.viewport = None
         self.force = True
         self.inj = Injector()
+        self.send_lock = threading.Lock()  # frames and clipboard share the socket
+        self.clip_lock = threading.Lock()
+        self.clip_last = None
 
     def reader(self):
         warned = False
@@ -160,6 +175,8 @@ class Session:
                 elif t == "view":
                     self.viewport = (max(int(m["w"]), 64), max(int(m["h"]), 64))
                     self.force = True
+                elif t == "clip":
+                    self.clip_in(m.get("text"))
                 elif not self.args.view_only:
                     try:
                         self.inj.handle(m)
@@ -172,8 +189,39 @@ class Session:
         finally:
             self.alive = False
 
+    def clip_in(self, text):
+        if not self.args.clipboard or not isinstance(text, str):
+            return
+        if not text or len(text) > CLIP_MAX:
+            return
+        try:
+            with self.clip_lock:
+                clip_set(text)
+                self.clip_last = text  # so it is not echoed back
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def clip_watch(self):
+        """Send the Mac's clipboard to the viewer whenever it changes."""
+        try:
+            self.clip_last = clip_get()  # only changes made from now on
+            while self.alive:
+                time.sleep(0.4)
+                with self.clip_lock:
+                    text = clip_get()
+                    changed = bool(text) and text != self.clip_last
+                    if changed:
+                        self.clip_last = text
+                if changed and len(text) <= CLIP_MAX:
+                    with self.send_lock:
+                        send_json(self.conn, {"t": "clip", "text": text})
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     def run(self):
         threading.Thread(target=self.reader, daemon=True).start()
+        if self.args.clipboard:
+            threading.Thread(target=self.clip_watch, daemon=True).start()
         interval = 1.0 / self.args.fps
         prev = None
         try:
@@ -199,7 +247,8 @@ class Session:
                                 img = img.resize(size, Image.BILINEAR, reducing_gap=2.0)
                         buf = io.BytesIO()
                         img.save(buf, "JPEG", quality=self.args.quality)
-                        send_msg(self.conn, MSG_FRAME, buf.getvalue())
+                        with self.send_lock:
+                            send_msg(self.conn, MSG_FRAME, buf.getvalue())
                         self.sent += 1
                     rest = interval - (time.perf_counter() - start)
                     if rest > 0:
@@ -233,7 +282,10 @@ def main():
     ap.add_argument("--quality", type=int, default=80, help="JPEG quality 1-95")
     ap.add_argument("--monitor", type=int, default=1, help="1 = main display")
     ap.add_argument("--view-only", action="store_true", help="ignore viewer input")
+    ap.add_argument("--no-clipboard", dest="clipboard", action="store_false",
+                    help="do not share the clipboard")
     args = ap.parse_args()
+    args.clipboard = args.clipboard and CLIPBOARD_OK
 
     CONFIG_DIR.mkdir(exist_ok=True)
     code = load_code()

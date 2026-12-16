@@ -22,7 +22,7 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from protocol import (MSG_FRAME, MSG_JSON, PORT, auth_mac, recv_msg,
+from protocol import (CLIP_MAX, MSG_FRAME, MSG_JSON, PORT, auth_mac, recv_msg,
                       send_json)
 
 CONFIG = Path.home() / ".macbridge" / "client.json"
@@ -90,6 +90,7 @@ class Receiver(threading.Thread):
         self.lock = threading.Lock()
         self.frame = None
         self.unacked = 0
+        self.clip = None
         self.dead = False
 
     def run(self):
@@ -100,6 +101,9 @@ class Receiver(threading.Thread):
                     with self.lock:
                         self.frame = payload
                         self.unacked += 1
+                elif isinstance(payload, dict) and payload.get("t") == "clip":
+                    with self.lock:
+                        self.clip = payload.get("text")
         except (OSError, ValueError):
             self.dead = True
 
@@ -108,6 +112,11 @@ class Receiver(threading.Thread):
             frame, n = self.frame, self.unacked
             self.frame, self.unacked = None, 0
         return frame, n
+
+    def take_clip(self):
+        with self.lock:
+            clip, self.clip = self.clip, None
+        return clip
 
 
 def set_grab(on):
@@ -131,7 +140,7 @@ def fit_rect(image_size, window_size):
     return pygame.Rect((ww - w) // 2, (wh - h) // 2, w, h)
 
 
-def run(sock, quit_after=None):
+def run(sock, quit_after=None, clipboard=True):
     try:  # crisp pixels on scaled Windows displays
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -162,6 +171,9 @@ def run(sock, quit_after=None):
     held = set()
     frames = 0
     started = time.time()
+    clipboard = clipboard and hasattr(pygame.scrap, "get_text")
+    clip_last = None
+    next_clip = 0.0
     clock = pygame.time.Clock()
 
     def norm(pos):
@@ -239,6 +251,25 @@ def run(sock, quit_after=None):
         if n:
             send({"t": "a", "n": n})
 
+        if clipboard:
+            incoming = rx.take_clip()
+            now = time.time()
+            if isinstance(incoming, str) and incoming and len(incoming) <= CLIP_MAX:
+                try:  # the Mac copied something: put it on the PC clipboard
+                    pygame.scrap.put_text(incoming)
+                    clip_last = incoming
+                except pygame.error:
+                    pass
+            elif now >= next_clip and pygame.key.get_focused():
+                next_clip = now + 0.4
+                try:  # the PC copied something: send it while the viewer is in use
+                    text = pygame.scrap.get_text().replace("\r\n", "\n")
+                except pygame.error:
+                    text = ""
+                if text and text != clip_last and len(text) <= CLIP_MAX:
+                    clip_last = text
+                    send({"t": "clip", "text": text})
+
         if dirty and image is not None:
             rect = fit_rect(image.get_size(), screen.get_size())
             if scaled is None:
@@ -262,6 +293,8 @@ def main():
     ap.add_argument("host", nargs="?", help="Mac address shown by the agent")
     ap.add_argument("--code", help="pairing code shown by the agent")
     ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--no-clipboard", dest="clipboard", action="store_false",
+                    help="do not share the clipboard")
     ap.add_argument("--quit-after", type=float, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -280,7 +313,7 @@ def main():
     CONFIG.parent.mkdir(exist_ok=True)
     CONFIG.write_text(json.dumps({"host": host, "code": code}))
 
-    frames = run(sock, args.quit_after)
+    frames = run(sock, args.quit_after, args.clipboard)
     sock.close()
     if args.quit_after:
         print(f"frames shown: {frames}")

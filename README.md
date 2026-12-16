@@ -28,6 +28,12 @@ the pairing code; they are remembered in `%USERPROFILE%\.macbridge`.
 Right Ctrl is the host key: `Right Ctrl+F` fullscreen, `Right Ctrl+G`
 toggle capture of system keys (Win, Alt+Tab), `Right Ctrl+Q` quit.
 
+## Clipboard
+
+Text you copy on one machine can be pasted on the other. The PC's clipboard
+is sent to the Mac only while the viewer window is focused. Images and files
+are not shared. Start either side with `--no-clipboard` to turn it off.
+
 ## Agent options
 
 `--fps 30`, `--quality 80`, `--monitor 1`, `--view-only`, `--port 47800`.
