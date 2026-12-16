@@ -67,6 +67,21 @@ MacBridge to the Start menu, and can be removed from **Settings > Apps**.
 
 Then pick your Mac in MacBridge and type the pairing code, as in step 3 below.
 
+**Updates.** MacBridge asks GitHub for the latest release when it starts
+(the Mac app also a few times a day) and tells you when there is a newer one.
+Nothing else is sent, and nothing is installed without a click.
+
+- On the PC: **Options > Install version X** in the viewer, or the row in
+  the MacBridge window. It downloads the installer, closes, installs and
+  reopens; the Mac and its pairing code are kept.
+- On the Mac: **Update to version X** in the menu opens the download. Quit
+  MacBridge, drag the new one onto Applications and allow the two
+  permissions again. Do this at the Mac: the PC cannot reconnect until both
+  are back on.
+- Installed from this folder instead: you are told a version is out, and
+  update with `git pull` on both sides, then
+  `./macbridge-service.command restart` on the Mac.
+
 The apps are built by GitHub from this repository
 (`.github/workflows/build.yml`) whenever a version tag such as `v1.0.0` is
 pushed. To build them yourself: `python -m PyInstaller --noconfirm
@@ -426,6 +441,7 @@ do not trust, such as public Wi-Fi, stop it
 | `install-mac.command`, `install-windows.bat` | one-time setup for each side |
 | `install-mac-headless.sh`, `install-windows-headless.ps1` | the same setup with no questions, for SSH and scripts |
 | `macbridge_app.py`, `macbridge_mac.py` | what the packaged Windows app and Mac menu-bar app start with |
+| `updates.py` | the check for a newer release |
 | `packaging/`, `.github/workflows/build.yml` | recipes that build `MacBridge-Setup.exe` and `MacBridge.dmg` |
 | `agent.py`, `capture.swift`, `display.m` | the Mac agent and its screen-capture and virtual-display helpers |
 | `launcher.pyw`, `client.py` | the Windows launcher and viewer |

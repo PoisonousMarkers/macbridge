@@ -12,7 +12,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[(str(ROOT / "build" / name), ".") for name in ("mbcapture", "mbdisplay")],
     datas=[(str(ROOT / "macbridge.png"), ".")],
-    hiddenimports=["agent", "protocol", "AppKit", "Quartz", "ApplicationServices", "mss.darwin",
+    hiddenimports=["agent", "protocol", "updates", "certifi", "AppKit", "Quartz", "ApplicationServices", "mss.darwin",
                    "pynput.keyboard._darwin", "pynput.mouse._darwin"],
     excludes=["tkinter", "pygame", "av", "numpy"],
 )

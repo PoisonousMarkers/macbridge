@@ -24,6 +24,7 @@ from pathlib import Path
 import pygame
 
 import client as ui  # the viewer's title bar, icons and fonts
+import updates
 from protocol import MSG_JSON, PORT, discover, recv_msg
 
 HERE = Path(__file__).resolve().parent
@@ -161,6 +162,9 @@ class App:
         self.focus = 0
         self.running = True
         self.dirty = True
+        self.update = None         # a newer release, from updates.check()
+        self.updating = False
+        self.update_note = ""      # why the update could not be installed
 
         pygame.init()
         self.hook = None
@@ -194,6 +198,8 @@ class App:
             warnings.simplefilter("ignore")
             self.window = pygame.Window.from_display_module()
 
+        threading.Thread(target=lambda: self.events.put(("update", updates.check())),
+                         daemon=True).start()
         if self.client.get("host") and self.client.get("code"):
             self.check()
         else:
@@ -296,6 +302,19 @@ class App:
             for line in self.wrap(self.detail, c.font, w - 2 * pad)[:4]:
                 screen.blit(c.text(c.font, line, MUTED), (pad, y))
                 y += c.font.get_linesize() + int(2 * s)
+            if self.update:  # a row above the buttons
+                y = h - pad - int(36 * s) - int(50 * s)
+                pygame.draw.line(screen, (58, 58, 62), (pad, y - int(10 * s)), (w - pad, y - int(10 * s)))
+                words = (self.update_note or "Downloading the update\u2026" if self.updating or self.update_note
+                         else f"Version {self.update['version']} is available")
+                if self.updating:
+                    c.spinner(screen, (pad + int(8 * s), y + int(18 * s)), int(8 * s), ui.BAR_FG)
+                screen.blit(c.text(c.font, words, MUTED),
+                            (pad + (int(26 * s) if self.updating else 0),
+                             y + int(18 * s) - c.font.get_linesize() // 2))
+                if not self.updating:
+                    self.push_button(w - pad, y, "Install" if updates.can_install(self.update)
+                                     else "Open the page", "update", "refresh", right=True)
             y = h - pad - int(36 * s)
             x = pad
             if self.button:
@@ -419,6 +438,14 @@ class App:
             self.main_action()
         elif action == "check":
             self.check()
+        elif action == "update" and self.update and not self.updating:
+            if updates.can_install(self.update):
+                self.updating, self.update_note, self.dirty = True, "", True
+                found = self.update
+                threading.Thread(target=lambda: self.events.put(("installer", updates.install(found))),
+                                 daemon=True).start()
+            else:
+                updates.open_page(self.update)
         elif action == "sliders":
             self.settings()
         elif action == "save":
@@ -511,6 +538,19 @@ class App:
         pygame.quit()
 
     # ---------- background work ----------
+    def on_update(self, found):
+        if found:
+            self.update = found
+            self.heights["main"] += int(50 * self.s)
+            self.dirty = True
+
+    def on_installer(self, problem):
+        self.updating, self.dirty = False, True
+        if problem:
+            self.update_note = f"Not installed: {problem}"
+        else:
+            self.running = False  # the installer is running and reopens MacBridge
+
     def check(self, quiet=False):
         host = self.client.get("host")
         if not host or self.viewer or self.working:

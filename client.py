@@ -32,6 +32,8 @@ from pathlib import Path
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
+import updates
+
 from protocol import (APP_VERSION, AUDIO_RATE, CLIP_MAX, MSG_AUDIO, MSG_FILE, MSG_FRAME,
                       MSG_JSON, MSG_MIC, MSG_REGION, MSG_VIDEO, PORT, FileInbox, SoundBuffer,
                       auth_mac, recv_msg, send_file, send_json, send_msg)
@@ -810,6 +812,8 @@ class Chrome:
         self.info = {}        # what the Mac offers: displays, resolutions, sound
         self.sound = False    # the Mac's sound is playing here
         self.mic = False      # the PC's microphone is going to the Mac
+        self.update = None    # a newer release, from updates.check()
+        self.updating = False
         self.sound_ok = self.mic_ok = False  # this PC can play / record
         self.view_size = (0, 0)  # the picture area, for "match this window"
         self.extra = False    # this is the second window, showing the added display
@@ -1283,6 +1287,16 @@ class Chrome:
         rows.append(("head", "Files", None, False, ""))
         rows.append(("row", "Get the files copied on the Mac", "menu:fetch", False, ""))
         rows.append(("note", "Drop files on this window to send them to the Mac", None, False, ""))
+        if self.update:
+            rows.append(("head", "Update", None, False, ""))
+            if self.updating:
+                rows.append(("note", "Downloading the update\u2026", None, False, ""))
+            else:
+                rows.append(("row", (f"Install version {self.update['version']}"
+                                     if updates.can_install(self.update) else
+                                     f"Version {self.update['version']} is out: open the page"),
+                             "menu:update", False, ""))
+            rows.append(("note", f"This is version {APP_VERSION}", None, False, ""))
         return rows
 
     def draw_menu(self, screen, area):
@@ -1646,6 +1660,18 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
     rect = area_rect()
     threading.Thread(target=heartbeat, daemon=True).start()
+    update_done = []  # filled by the installer thread: None, or what went wrong
+
+    def look_for_update():
+        chrome.update = updates.check()
+        if chrome.update:
+            chrome.say(f"MacBridge {chrome.update['version']} is available: see Options", 5.0)
+
+    def run_update():
+        update_done.append(updates.install(chrome.update))
+
+    if extra is None and not quit_after:
+        threading.Thread(target=look_for_update, daemon=True).start()
 
     def send_view():
         area = area_rect()
@@ -1849,6 +1875,14 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
         elif action == "menu:fetch":
             chrome.menu = False
             send({"t": "fetch"})
+        elif action == "menu:update" and chrome.update and not chrome.updating:
+            chrome.menu = False
+            if updates.can_install(chrome.update):
+                chrome.updating = True
+                chrome.say("Downloading the update: MacBridge will close and reopen", 60.0)
+                threading.Thread(target=run_update, daemon=True).start()
+            else:
+                updates.open_page(chrome.update)
         elif action in ("menu:match", "menu:extend") or action.startswith("menu:size:"):
             chrome.menu = False
             area = area_rect()
@@ -2270,6 +2304,13 @@ def run(sock, quit_after=None, clipboard=True, video=True, host="Mac", reconnect
 
         if quit_after and time.time() - started > quit_after:
             running = False
+        if update_done:
+            problem = update_done.pop()
+            chrome.updating = False
+            if problem:
+                chrome.say(f"Update not installed: {problem}", 6.0)
+            else:
+                running = False  # the installer is running and reopens MacBridge
 
     send({"t": "relall"})
     running = False

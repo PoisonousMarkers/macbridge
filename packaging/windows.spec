@@ -23,7 +23,7 @@ a = Analysis(
     [str(ROOT / "macbridge_app.py")],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / name), ".") for name in ("launcher.pyw", "macbridge.png", "macbridge.ico")],
-    hiddenimports=imports_of(ROOT / "launcher.pyw") + ["client", "protocol"],
+    hiddenimports=imports_of(ROOT / "launcher.pyw") + ["client", "protocol", "updates"],
     excludes=["tkinter", "mss", "pynput", "PIL"],
 )
 pyz = PYZ(a.pure)

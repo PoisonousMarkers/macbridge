@@ -41,3 +41,5 @@ Name: "{autodesktop}\MacBridge"; Filename: "{app}\MacBridge.exe"; AppUserModelID
 
 [Run]
 Filename: "{app}\MacBridge.exe"; Description: "Open MacBridge"; Flags: nowait postinstall skipifsilent
+; An update started from inside MacBridge runs silently: reopen it afterwards.
+Filename: "{app}\MacBridge.exe"; Flags: nowait; Check: WizardSilent

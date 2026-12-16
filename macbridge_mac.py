@@ -137,6 +137,7 @@ def login_item(on=None):
 
 
 def run_app():
+    import objc
     from AppKit import (NSAlert, NSApplication, NSApplicationActivationPolicyAccessory, NSImage,
                         NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSStatusBar,
                         NSVariableStatusItemLength, NSWorkspace)
@@ -144,6 +145,7 @@ def run_app():
     from PyObjCTools import AppHelper
 
     class Controller(NSObject):
+        @objc.python_method
         def start(self):
             self.agent = Agent()
             self.item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
@@ -167,6 +169,10 @@ def run_app():
             self.after = self.add("I have allowed them: restart the agent", "restart:")
             self.gap = NSMenuItem.separatorItem()
             self.menu.addItem_(self.gap)
+            self.newer = self.add("Update available…", "update:")
+            self.newer.setHidden_(True)
+            self.update = None
+            self.checked = 0.0
             self.add("Show the pairing code…", "showCode:")
             self.login = self.add("Open at login", "toggleLogin:")
             self.add("Restart the agent", "restart:")
@@ -194,12 +200,14 @@ def run_app():
                          "code”. MacBridge will open by itself at login; that can be "
                          "switched off in the same menu.")
 
+        @objc.python_method
         def add(self, title, action):
             entry = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
             entry.setTarget_(self)
             self.menu.addItem_(entry)
             return entry
 
+        @objc.python_method
         def say(self, title, text, extra=None):
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             alert = NSAlert.alloc().init()
@@ -218,6 +226,28 @@ def run_app():
             self.after.setHidden_(not missing)
             self.gap.setHidden_(not missing)
             self.login.setState_(1 if login_item() else 0)
+            if time.time() - self.checked > 6 * 3600:  # at start, then a few times a day
+                self.checked = time.time()
+                threading.Thread(target=self.lookForUpdate, daemon=True).start()
+            if self.update:
+                self.newer.setTitle_(f"Update to version {self.update['version']}…")
+                self.newer.setHidden_(False)
+
+        @objc.python_method
+        def lookForUpdate(self):
+            import updates
+            self.update = updates.check() or self.update
+
+        def update_(self, sender):
+            import updates
+            pressed = self.say(f"MacBridge {self.update['version']} is available",
+                               "Download it, quit MacBridge from this menu, then drag the new "
+                               "one onto Applications and open it.\n\nmacOS will ask for Screen "
+                               "Recording and Accessibility again, so do this when you are at "
+                               "the Mac: the PC cannot reconnect until both are switched on.",
+                               "Download")
+            if pressed == 1001:  # the second button
+                updates.open_page(self.update, updates.MAC_ASSET)
 
         def openScreen_(self, sender):
             NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(SCREEN_PANE))
