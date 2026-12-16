@@ -24,7 +24,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageStat
 
 import agent
-from protocol import MSG_FRAME, MSG_JSON, MSG_REGION, recv_msg, send_json, send_msg
+from protocol import (MSG_FRAME, MSG_JSON, MSG_REGION, MSG_VIDEO, recv_msg,
+                      send_json, send_msg)
 
 OUT = []
 
@@ -65,16 +66,18 @@ def tls_pair():
     return server, result["viewer"]
 
 
-def viewer(sock, viewport, regions, counts):
+def viewer(sock, viewport, regions, counts, video=False):
     """Acks every frame straight away, like a viewer that keeps up."""
     try:
         view = {"t": "view", "w": viewport[0], "h": viewport[1]}
         if regions:
             view["regions"] = 1
+        if video:
+            view["video"] = 1
         send_json(sock, view)
         while True:
             kind, payload = recv_msg(sock)
-            if kind == MSG_FRAME or kind == MSG_REGION:
+            if kind in (MSG_FRAME, MSG_REGION, MSG_VIDEO):
                 counts[kind] = counts.get(kind, 0) + 1
                 counts["last"] = (kind, payload)
                 send_json(sock, {"t": "a", "n": 1})
@@ -140,7 +143,7 @@ def legacy_reader(conn, state):
 
 def make_args(fps):
     return types.SimpleNamespace(fps=fps, quality=80, monitor=1, view_only=True,
-                                 clipboard=False, stats=False)
+                                 clipboard=False, stats=False, helper=None, bitrate=20)
 
 
 def summarize(history):
@@ -234,6 +237,40 @@ class FakeScreen:
 
 
 # ---- checks --------------------------------------------------------------------
+
+def run_video(viewport, seconds):
+    """The H.264 path on the real screen. It only sends when the picture changes."""
+    helper = agent.capture_helper()
+    if helper is None:
+        say("video helper not available (could not be built)")
+        return
+    server, client = tls_pair()
+    counts = {}
+    stats = agent.Stats(show=False)
+    threading.Thread(target=viewer, args=(client, viewport, True, counts, True),
+                     daemon=True).start()
+    args = make_args(60)
+    args.helper = helper
+    session = agent.Session(server, args, stats=stats)
+    worker = threading.Thread(target=session.run, daemon=True)
+    worker.start()
+    time.sleep(seconds + 1.2)
+    session.stop()
+    worker.join(3)
+    for s in (server, client):
+        try:
+            s.close()
+        except OSError:
+            pass
+    busy = [r for r in stats.history if r["frames"]]
+    say(f"H.264 frames: {counts.get(MSG_VIDEO, 0)}, JPEG frames (fallback): "
+        f"{counts.get(MSG_FRAME, 0) + counts.get(MSG_REGION, 0)}")
+    say(f"Average: {stats.summary()}")
+    if busy:
+        best = max(busy, key=lambda r: r["fps"])
+        say(f"Busiest second: {best['fps']:.1f} fps, {best['encode']:.1f} ms from screen "
+            f"update to encoded, {best['kb']:.1f} KB/frame, {best['mbit']:.1f} Mbit/s")
+
 
 def check_environment():
     say("== Environment ==")
@@ -398,6 +435,10 @@ def main():
     if not a.synthetic:
         say("")
         check_retina_grab()
+        say("\n== H.264 video, 1440x900 window ==")
+        print(">>> For the next 10 seconds, drag a window around or scroll a page, "
+              "so there is motion to measure. <<<", flush=True)
+        run_video((1440, 900), 10)
 
     Path(a.out).write_text("\n".join(OUT) + "\n")
     print(f"\nSaved to {a.out}")

@@ -90,7 +90,8 @@ are not shared. Start either side with `--no-clipboard` to turn it off.
 
 ## Agent options
 
-`--fps 60`, `--quality 80`, `--monitor 1`, `--view-only`, `--port 47800`.
+`--fps 60`, `--bitrate 20`, `--no-video`, `--quality 80`, `--monitor 1`,
+`--view-only`, `--port 47800`.
 
 `--stats` prints the achieved frame rate, the time spent in each stage
 (capture, diff, resize, encode, send), the data rate, and how much of the time
@@ -98,15 +99,23 @@ the agent was waiting for the viewer, once a second while a viewer is connected.
 
 ## Speed
 
-The agent sends the whole screen once, then only the part that changed, so
-typing and pointer movement cost very little. Both sides need this version for
-that; an older viewer or agent still works and falls back to whole frames.
-When nothing on screen changes and no input arrives for two seconds, the agent
-checks the screen 20 times a second instead of 60 until something happens.
+With both sides on this version the Mac sends hardware-encoded H.264 video:
+macOS hands over the screen already scaled to the viewer's window
+(ScreenCaptureKit), up to 60 frames a second, and nothing is sent while the
+screen is still. The first time it runs, the agent compiles a small helper
+from `capture.swift` (about 10 seconds; needs Xcode or its command line
+tools). On the PC, `MacBridge.bat` installs the two extra packages the viewer
+needs to decode it (`av` and `numpy`).
 
-Full-screen video or fast scrolling still sends whole JPEG frames, which is a
-lot of data for Wi-Fi. If that stutters, lower `--quality` (60 is still
-readable) or make the viewer window smaller.
+If video is not possible (an older viewer or agent, the helper cannot be
+built, `av` is missing, or capture fails) the agent falls back to JPEG: the
+whole screen once, then only the parts that change. That path tops out around
+35-40 frames a second on a Retina MacBook. The agent's log says which one is
+in use ("sending H.264 video" or "using JPEG for this viewer").
+
+Options: agent `--bitrate 20` (video data rate in Mbit/s; lower it on weak
+Wi-Fi), agent or viewer `--no-video` to force JPEG, agent `--quality 80` and
+`--fps 60`.
 
 To check the Mac side and time it without the PC, run in Terminal on the Mac:
 
@@ -114,7 +123,8 @@ To check the Mac side and time it without the PC, run in Terminal on the Mac:
 
 It reports whether Screen Recording and Accessibility are granted, tests
 capture, input and the clipboard (the pointer moves a few pixels and Shift is
-tapped), and times each stage. Results are saved to `bench-results.txt`.
+tapped), and times each stage of the JPEG path and then the video path.
+Results are saved to `bench-results.txt`.
 
 ## Security
 
